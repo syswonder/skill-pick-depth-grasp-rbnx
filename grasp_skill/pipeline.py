@@ -642,6 +642,90 @@ class Pipeline:
             planned=list(focus["planned"]), notes=notes, attempts=attempts,
             returned_to_nominal=(winning_anchor is None and moved))
 
+    # 规划被拒（够不着/太斜/横向差太多）时，最多再换几个观察位重新规划一次。
+    # 注意与 _observe 的分工：_observe 是"看不清 → 换个位子看"；这里是"看得清、
+    # 但这一爪规划不过关 → 换个视角，臂的姿态/残余误差可能就好起来了"。0 = 关掉。
+    PLAN_RETRY_VIEWS = 4
+
+    def _plan_and_reach(self, look: dict) -> dict:
+        """用这一眼的测量解一次抓取 + 可达解（纯数学，不碰硬件）。"""
+        plan = grasp.plan(look["top_point"], look["plane"], look["long_axis"],
+                          look["closing"], look["footprint_width"], self.calib.gripper)
+        if not plan["ok"]:
+            return {"ok": False, "kind": "plan", "why": "；".join(plan["problems"]),
+                    "plan": plan}
+        reach = motion.plan_reach(self.calib, plan,
+                                  tilt_limit_deg=grasp.MAX_OBLIQUITY_DEG, n_starts=8)
+        if not reach["ok"]:
+            return {"ok": False, "kind": "reach", "why": reach.get("why", ""),
+                    "plan": plan, "reach": reach}
+        return {"ok": True, "kind": "ok", "plan": plan, "reach": reach}
+
+    def _plan_retry_views(self) -> list:
+        """规划被拒时可换的观察位（只给位姿，不在这里移动/观测）。
+
+        复用 observe_scan 的撒点器（与 _observe 同一套配置、同一批锚点），但目的不同：
+        这里要的不是"看得清"，而是换一个视角重新规划——远端/低点那些位置，稍微换个
+        距离和角度，IK 的姿态差和横向残余往往就从 20 mm 掉到几毫米。
+
+        可选键 `observe_scan.plan_retry_views`（整数，默认 4，0 关闭）。merged_config
+        会忽略不认识的键，所以这里直接读原始配置。
+        """
+        if observe_scan is None:
+            return []
+        try:
+            limit = int(self.observe_scan_config.get("plan_retry_views",
+                                                     self.PLAN_RETRY_VIEWS)
+                        or 0)
+        except (TypeError, ValueError):
+            limit = self.PLAN_RETRY_VIEWS
+        if limit <= 0:
+            return []
+        try:
+            config = observe_scan.merged_config(self.observe_scan_config)
+        except Exception:                        # noqa: BLE001 —— 补救路径，坏了就当没有
+            return []
+        if not bool(config.get("enabled", True)):
+            return []
+        surface_z = self._estimate_surface_z_from_capture(config)
+        if surface_z is None:
+            ramp = self.scene.get("ramp") if isinstance(self.scene, dict) else None
+            plane = ramp.get("plane") if isinstance(ramp, dict) else None
+            point = plane.get("point") if isinstance(plane, dict) else None
+            if isinstance(point, (list, tuple)) and len(point) >= 3:
+                surface_z = float(point[2])
+        if surface_z is None:
+            return []
+        anchors = [list(self._photo_pose())]
+        for joints in config.get("anchors_deg") or []:
+            try:
+                joints = [float(v) for v in joints]
+            except (TypeError, ValueError):
+                continue
+            if len(joints) == 6 and all(np.isfinite(joints)):
+                anchors.append(joints)
+        views = []
+        seen = [list(self._photo_pose())]
+        for anchor_joints in anchors:
+            try:
+                plan = observe_scan.plan_views(self.calib, anchor_joints,
+                                               float(surface_z), config)
+            except Exception as error:            # noqa: BLE001 —— 规划器炸了不该拖垮抓取
+                log.warning("规划重试观察位出错（%s: %s），跳过这个锚点",
+                            type(error).__name__, error)
+                continue
+            for view in plan.get("views") or []:
+                target = [float(v) for v in view.get("joints_deg") or []]
+                if len(target) != 6 or self._pose_seen(target, seen):
+                    continue
+                seen.append(target)
+                views.append({"label": "3-plan-retry-%d" % (len(views) + 1),
+                              "joints_deg": target,
+                              "deviation_deg": view.get("deviation_deg")})
+                if len(views) >= limit:
+                    return views
+        return views
+
     def _walk_to_hover(self, hover_tip, look: dict) -> dict:
         """走到悬停位（物体上方 10 厘米），返回实到的关节角。
 
@@ -850,15 +934,50 @@ class Pipeline:
         # 那一眼就报出来。之前排在第 4 步（悬停之后），"物体太矮"要等臂白走一趟才报——
         # 现场实测就是这么发生的。
         plane_normal = np.asarray(look["plane"]["normal"], dtype=float)
-        plan = grasp.plan(look["top_point"], look["plane"], look["long_axis"],
-                          look["closing"], look["footprint_width"], self.calib.gripper)
-        if not plan["ok"]:
-            result["problems"].append("计划没通过：" + "；".join(plan["problems"]))
-            return result
-        # 抓取这一下要走满：候选够不着就换下一个（里面按"离首选多近"排序、过一个就停），
-        # 预算是 8 的道理同悬停那步。
-        reach = motion.plan_reach(self.calib, plan,
-                                  tilt_limit_deg=grasp.MAX_OBLIQUITY_DEG, n_starts=8)
+        verdict = self._plan_and_reach(look)
+        if not verdict["ok"]:
+            # 规划不过关不等于"这个目标抓不了"：先换几个观察位重新看一眼再规划。
+            # 现场实测（土豆在 20° 的斜坡垫上）：标称位横向差 20~26 mm、姿态偏 20°，
+            # 换个更近/更正的角度后这两个数常常能掉进容差里。
+            tried = [{"view": "photo", "kind": verdict.get("kind"),
+                      "why": verdict.get("why")}]
+            won = False
+            for view in self._plan_retry_views():
+                try:
+                    self.servo(view["joints_deg"])
+                except Exception as error:        # noqa: BLE001 —— 走不过去就换下一个
+                    tried.append({"view": view["label"],
+                                  "why": "走不过去：%s" % error})
+                    continue
+                retry_look = self._look(view["label"])
+                result["stages"]["look_photo"] = retry_look.get("report")
+                if not retry_look["ok"]:
+                    tried.append({"view": view["label"], "why": retry_look["why"]})
+                    continue
+                verdict = self._plan_and_reach(retry_look)
+                tried.append({"view": view["label"], "kind": verdict.get("kind"),
+                              "why": verdict.get("why")})
+                if verdict["ok"]:
+                    look = retry_look
+                    plane_normal = np.asarray(look["plane"]["normal"], dtype=float)
+                    hover_tip = look["top_point"] + grasp.HOVER_M * plane_normal
+                    result["stages"]["hover_target_m"] = np.round(hover_tip, 4).tolist()
+                    log.info("规划被拒后换到 %s 重新规划成功（共试 %d 个位姿）",
+                             view["label"], len(tried))
+                    won = True
+                    break
+            result["stages"]["plan_retry"] = {"attempts": tried}
+            if not won:
+                self.servo(self._photo_pose())
+                reasons = "；".join("%s: %s" % (item.get("view"), item.get("why"))
+                                    for item in tried if item.get("why"))
+                result["problems"].append(
+                    "够不着：标称位和 %d 个备用观察位都没规划出合格的抓取（%s）"
+                    % (len(tried) - 1, reasons))
+                result["failure_kind"] = "out_of_reach"
+                return result
+        plan = verdict["plan"]
+        reach = verdict["reach"]
         result["stages"]["plan"] = {
             "object_height_mm": plan["object_height_m"] * 1000,
             "tip_height_mm": plan["tip_height_m"] * 1000,
