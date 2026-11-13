@@ -227,3 +227,33 @@ def test_band_returns_geometry_for_a_realistic_pose():
     stats = gate.band([0.0] * 6, surface_z=0.0)
     assert stats["points"] > 0
     assert 0.0 <= stats["central_ratio"] <= 1.0
+
+
+# --------------------------------------------------------------- 改取景角度
+
+def test_reaim_delta_points_toward_the_centre(monkeypatch):
+    """抓取带偏在上半（v 小）→ ΔJ2 为正（把带子往画面下方挪）。"""
+    gate = look_gate.ViewGate(FakeCalib(camera_pose=_down_z(height=0.4)), {"enabled": True})
+
+    def fake_band(joints, surface_z):
+        v_lo = 0.0 if abs(joints[1]) < 1e-9 else 0.10
+        return {"points": 100, "inside": 60, "central_ratio": 0.2,
+                "v_range": (v_lo, 0.42), "u_range": (0.1, 0.9),
+                "v_all": (v_lo, 0.42), "u_all": (0.1, 0.9)}
+
+    monkeypatch.setattr(gate, "band", fake_band)
+    out = gate.reaim_delta([0.0] * 6, surface_z=0.0)
+    assert out is not None
+    assert out["delta_j2_deg"] > 0                      # 往下挪
+    assert out["slope_per_deg"] > 0
+
+
+def test_reaim_delta_returns_none_when_band_is_not_measurable(monkeypatch):
+    gate = look_gate.ViewGate(FakeCalib(camera_pose=_down_z(height=0.4)), {"enabled": True})
+    monkeypatch.setattr(gate, "band", lambda joints, surface_z: {
+        "points": 0, "inside": 0, "central_ratio": 0.0,
+        "v_range": (float("nan"), float("nan")),
+        "u_range": (float("nan"), float("nan")),
+        "v_all": (float("nan"), float("nan")),
+        "u_all": (float("nan"), float("nan"))})
+    assert gate.reaim_delta([0.0] * 6, surface_z=0.0) is None

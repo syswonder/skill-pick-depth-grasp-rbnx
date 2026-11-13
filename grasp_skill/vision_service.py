@@ -44,6 +44,12 @@ RESOLVE_TIMEOUT_S = 60.0
 # 成功返回体里必须有的键：少了就是服务侧契约漂了，不能拿半份结果往下走。
 REQUIRED_RESULT_KEYS = ("top_point", "support", "long_axis", "closing", "bbox")
 
+# 这些 kind 是"这一次运气不好"，重试一次往往就过了：
+#   transport —— gRPC 超时 / 通道抖动（实测 VLM 一次 6–90 s，偶发 URLError/DEADLINE）
+#   server    —— 服务临时没接住（"上一次请求还没处理完"）
+# 不重试 measurement / request：换多少次都一样，白花时间。
+RETRY_KINDS = ("transport", "server")
+
 
 class VisionError(RuntimeError):
     """一次视觉调用失败。
@@ -124,9 +130,14 @@ def resolve_endpoint(skill, *, provider_id: str = "",
 class VisionClient:
     """`locate` 的 gRPC 客户端。只负责发请求、把响应变成 dict。"""
 
-    def __init__(self, endpoint: str, *, timeout_s: float = DEFAULT_TIMEOUT_S):
+    def __init__(self, endpoint: str, *, timeout_s: float = DEFAULT_TIMEOUT_S,
+                 retries: int = 1, retry_delay_s: float = 1.5):
         self.endpoint = _clean_endpoint(endpoint)
         self.timeout_s = float(timeout_s)
+        # 传输层/服务端临时错误的重试次数（不含首次）。VLM 单次实测 6–90 s，偶发超时
+        # 直接判"这一眼没量出来"会白丢一个观察位（要走位 15–25 s 才能补回来）。
+        self.retries = max(0, int(retries))
+        self.retry_delay_s = max(0.0, float(retry_delay_s))
         self._lock = threading.Lock()
         self._channel = None
         self._stubs: dict = {}
@@ -173,9 +184,34 @@ class VisionClient:
             self._channel = None
             self._stubs = {}
 
+    # ---------- 重试壳 ----------
+
+    def _with_retry(self, what: str, call):
+        """跑一次 call()，遇到可重试的 VisionError 就退避重来（最多 self.retries 次）。"""
+        attempts = 1 + self.retries
+        for attempt in range(attempts):
+            try:
+                result = call()
+            except VisionError as error:
+                if error.kind not in RETRY_KINDS or attempt + 1 >= attempts:
+                    raise
+                delay = self.retry_delay_s * (attempt + 1)
+                log.warning("%s 失败（%s），%.1f s 后重试（%d/%d）",
+                            what, error, delay, attempt + 1, attempts - 1)
+                time.sleep(delay)
+                continue
+            if attempt and isinstance(result, dict):
+                result["_retries"] = attempt
+            return result
+        raise AssertionError("unreachable")
+
     # ---------- 一次调用 ----------
 
     def locate(self, target: str = "", box=None) -> dict:
+        """量一眼（自动重试传输类失败）；语义同 `_locate_once`。"""
+        return self._with_retry("locate", lambda: self._locate_once(target, box))
+
+    def _locate_once(self, target: str = "", box=None) -> dict:
         """量一眼，返回相机系的几何量 dict。
 
         Args:
@@ -287,6 +323,13 @@ class VisionClient:
         return snapshot_id
 
     def locate_batch(self, target: str = "", snapshot_ids=None, max_images: int = 0) -> dict:
+        """多帧一次问 VLM（自动重试传输类失败）；语义同 `_locate_batch_once`。"""
+        return self._with_retry(
+            "locate_batch",
+            lambda: self._locate_batch_once(target, snapshot_ids, max_images))
+
+    def _locate_batch_once(self, target: str = "", snapshot_ids=None,
+                           max_images: int = 0) -> dict:
         """多帧一次问 VLM"哪张最清楚"，再量被选中的那一帧；返回相机系几何量 dict。
 
         `snapshot_ids` 顺序即优先级；`max_images <= 0` 用服务默认（6，硬上限 8）。

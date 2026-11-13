@@ -272,12 +272,18 @@ class ViewGate:
         front = cam[:, 2] > 0.05
         stats = {"points": int(len(points)), "inside": 0, "central_ratio": 0.0,
                  "v_range": (float("nan"), float("nan")),
-                 "u_range": (float("nan"), float("nan"))}
+                 "u_range": (float("nan"), float("nan")),
+                 # 未裁到画面内的 v/u 范围：`reaim_delta` 要用它算"差多少度才回中间"，
+                 # 用裁过的 v_range 会在带子出框时低估偏差。
+                 "v_all": (float("nan"), float("nan")),
+                 "u_all": (float("nan"), float("nan"))}
         if np.count_nonzero(front) < max(4, int(0.10 * len(points))):
             return stats
         uv = (K @ cam[front].T).T
         u = uv[:, 0] / uv[:, 2]
         v = uv[:, 1] / uv[:, 2]
+        stats["v_all"] = (float(np.min(v)) / height, float(np.max(v)) / height)
+        stats["u_all"] = (float(np.min(u)) / width, float(np.max(u)) / width)
         inside = (u >= 0) & (u <= width - 1) & (v >= 0) & (v <= height - 1)
         stats["inside"] = int(np.count_nonzero(inside))
         if not np.any(inside):
@@ -290,6 +296,41 @@ class ViewGate:
         stats["v_range"] = (float(np.min(vn)), float(np.max(vn)))
         stats["u_range"] = (float(np.min(un)), float(np.max(un)))
         return stats
+
+    def reaim_delta(self, joints_deg, surface_z, max_deg: float = 25.0):
+        """算"把抓取带挪到画面中央"需要的 ΔJ2（度）；算不出来返回 None。
+
+        用数值雅可比：先算当前 J2 处抓取带中心 v 与 J2+1° 处的 v，得到 dv/dJ2，
+        再解 (0.5 - v_center) / slope。v 轴朝下，所以"远处的东西贴上边"时 ΔJ2 为负
+        （压低视线），和实测调姿势的方向一致。夹到 ±max_deg。
+        """
+        try:
+            base = self.band(joints_deg, surface_z)
+        except Exception:                            # noqa: BLE001 —— 预筛永远不拦流程
+            return None
+        v_all = base.get("v_all") if isinstance(base, dict) else None
+        if not v_all or not np.all(np.isfinite(v_all)):
+            return None
+        v_lo, v_hi = float(v_all[0]), float(v_all[1])
+        probe = [float(v) for v in joints_deg]
+        if len(probe) != 6:
+            return None
+        probe[1] = probe[1] + 1.0
+        try:
+            neighbor = self.band(probe, surface_z)
+        except Exception:                            # noqa: BLE001
+            return None
+        other = neighbor.get("v_all") if isinstance(neighbor, dict) else None
+        if not other or not np.all(np.isfinite(other)):
+            return None
+        slope = 0.5 * ((float(other[0]) + float(other[1])) - (v_lo + v_hi))   # dv per deg
+        if abs(slope) < 1e-4:
+            return None
+        delta = (0.5 - 0.5 * (v_lo + v_hi)) / slope
+        delta = float(max(-max_deg, min(max_deg, delta)))
+        return {"delta_j2_deg": round(delta, 2),
+                "v_all": [round(v_lo, 3), round(v_hi, 3)],
+                "slope_per_deg": round(float(slope), 5)}
 
     # ------------------------------------------------------------------ 判据
     def screen(self, joints_deg, surface_z, dedupe: bool = True):

@@ -388,3 +388,26 @@ def test_reaim_disabled_goes_straight_to_fallback(monkeypatch):
     assert vision.captures == ["标称位", "锚点 1"]     # 没有额外取景
     assert vision.locate_calls == 0
     assert rig.look_labels == ["2-look-photo"]
+
+
+def test_reaim_uses_geometry_suggestion_when_gate_available(monkeypatch):
+    """预筛能算角度时，先用它给的方向/角度，而不是固定的 ∓8°。"""
+    rig = make_rig(anchors=[[10.0, 40.0, 0.0, 0.0, 0.0, 0.0]])
+    monkeypatch.setattr(pipeline, "observe_scan", StubScan())
+    _pretend_nominal(rig)
+
+    class FakeGate:
+        def reaim_delta(self, joints, surface_z):
+            return {"delta_j2_deg": -12.0, "v_all": [0.0, 0.35], "slope_per_deg": 0.02}
+
+    rig.pipeline.gate = FakeGate()
+    vision = ReaimVision(locate_ok_after=0)
+    rig.pipeline.vision = vision
+
+    result = {"ok": False, "stages": {}}
+    look, _stage = rig.pipeline._observe(result)
+
+    assert look["ok"] is True
+    assert rig.client.moves[-1][1] == rig.calib.observe_joints[1] - 12.0
+    assert look["batch"]["reaim_delta_deg"] == -12.0
+    assert result["stages"]["look_reaim_plan"]["gate_suggestion"]["delta_j2_deg"] == -12.0

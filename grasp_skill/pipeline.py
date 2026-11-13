@@ -583,13 +583,38 @@ class Pipeline:
             return None, None
         base = shots[0]
         base_joints = [float(v) for v in base["joints_deg"]]
-        attempts = []
+        # 方向优先由几何决定：抓取带偏在画面上半还是下半，算一次 ΔJ2 就知道该压还是该抬。
+        # 算不出来（没开预筛/标定不全/带子不可见）才退回固定 ∓reaim_deg 试两个方向。
+        deltas = []
+        suggestion = None
+        if self.gate is not None:
+            guess = self._surface_z_guess()
+            if guess is not None:
+                try:
+                    suggestion = self.gate.reaim_delta(base_joints, guess)
+                except Exception as error:                # noqa: BLE001 —— 预筛不拦流程
+                    log.warning("批量观察：算改取景角度失败（%s: %s），用固定角度",
+                                type(error).__name__, error)
+        if suggestion and abs(float(suggestion["delta_j2_deg"])) >= 1.0:
+            deltas.append(float(suggestion["delta_j2_deg"]))
         for sign in (-1.0, 1.0):
+            extra = float(sign * cfg["reaim_deg"])
+            if all(abs(extra - d) > 0.5 for d in deltas):
+                deltas.append(extra)
+        deltas = deltas[:2]
+        result.setdefault("stages", {})["look_reaim_plan"] = {
+            "from": base["name"], "deltas_deg": [round(d, 2) for d in deltas],
+            "gate_suggestion": suggestion}
+        attempts = []
+        for delta in deltas:
             joints = list(base_joints)
-            joints[1] = float(min(max(joints[1] + sign * cfg["reaim_deg"], 0.0), 180.0))
+            joints[1] = float(min(max(joints[1] + delta, 0.0), 180.0))
             if abs(joints[1] - base_joints[1]) < 1e-6:       # 顶到关节限位，没得改
                 continue
-            label = "2-look-reaim%+d" % int(sign * cfg["reaim_deg"])
+            sign = 1.0 if delta >= 0 else -1.0
+            label = "2-look-reaim%+.1f" % round(joints[1] - base_joints[1], 1)
+            if abs(delta - round(delta)) < 1e-9:
+                label = "2-look-reaim%+d" % int(delta)
             try:
                 self.servo(joints)
                 state = self.client.state()
@@ -605,6 +630,7 @@ class Pipeline:
             look["batch"] = {"pose": label, "index": 0, "tried": 1, "names": [label],
                              "joints_deg": [round(float(v), 2) for v in joints],
                              "reaim_from": base["name"],
+                             "reaim_delta_deg": round(float(delta), 2),
                              "snapshot_id": snapshot,
                              "attempts": attempts}
             result.setdefault("stages", {})["look_reaim"] = {
@@ -618,6 +644,20 @@ class Pipeline:
         result.setdefault("stages", {})["look_reaim"] = {
             "from": base["name"], "attempts": attempts, "message": message[:200]}
         return None, None
+
+    def _surface_z_guess(self):
+        """批量阶段还没量过深度，只能拿场景里的常量承托面兜底（可能过时，够算角度就行）。"""
+        try:
+            ramp = self.scene.get("ramp") if isinstance(self.scene, dict) else None
+            plane = ramp.get("plane") if isinstance(ramp, dict) else None
+            point = plane.get("point") if isinstance(plane, dict) else None
+            if isinstance(point, (list, tuple)) and len(point) >= 3:
+                value = float(point[2])
+                if np.isfinite(value):
+                    return value
+        except (TypeError, ValueError):                    # noqa: BLE001
+            return None
+        return 0.0
 
     def _observe(self, result: dict) -> tuple:
         """第 1、2 步：去拍照位看一眼；看不准、且是"这一眼没量出来"那类失败，才换几个
