@@ -184,3 +184,46 @@ def test_pipeline_skips_gated_views_without_servoing(monkeypatch):
     assert stage["returned_to_nominal"] is False
     assert stage["attempts"] and all(a.get("skipped") for a in stage["attempts"])
     assert any("几何预筛" in note for note in stage["notes"])
+
+
+# --------------------------------------------------------------------------- 抓取带贴边
+
+def test_band_config_defaults_and_clamping():
+    config = look_gate.merged_config()
+    assert config["band_radius_m"][0] < config["band_radius_m"][1]
+    assert 0.0 < config["band_center_frac"] <= 1.0
+    bad = look_gate.merged_config({"band_radius_m": [0.9, 0.1],
+                                   "band_center_frac": 5,
+                                   "min_band_center_ratio": -2})
+    assert bad["band_radius_m"] == list(look_gate.GATE_DEFAULTS["band_radius_m"])
+    assert bad["band_center_frac"] <= 1.0
+    assert bad["min_band_center_ratio"] >= 0.0
+
+
+def test_screen_skips_pose_whose_band_sits_at_the_edge(monkeypatch):
+    """抓取带被顶到画面边缘 → 走位和 VLM 都省掉（以前这种必然得到「框贴边」）。"""
+    gate = look_gate.ViewGate(FakeCalib(camera_pose=_down_z(height=0.4)), {"enabled": True})
+    monkeypatch.setattr(gate, "band", lambda joints, surface_z: {
+        "points": 100, "inside": 90, "central_ratio": 0.05,
+        "v_range": (0.0, 0.42), "u_range": (0.1, 0.9)})
+    verdict = gate.screen([0.0] * 6, surface_z=0.0, dedupe=False)
+    assert verdict["ok"] is False
+    assert "抓取带顶到画面边缘" in verdict["reason"]
+    assert verdict["band"]["central_ratio"] == 0.05
+
+
+def test_screen_keeps_pose_with_centred_band(monkeypatch):
+    gate = look_gate.ViewGate(FakeCalib(camera_pose=_down_z(height=0.4)), {"enabled": True})
+    monkeypatch.setattr(gate, "band", lambda joints, surface_z: {
+        "points": 100, "inside": 95, "central_ratio": 0.8,
+        "v_range": (0.2, 0.8), "u_range": (0.2, 0.8)})
+    assert gate.screen([0.0] * 6, surface_z=0.0, dedupe=False)["ok"] is True
+
+
+def test_band_returns_geometry_for_a_realistic_pose():
+    gate = look_gate.ViewGate(FakeCalib(camera_pose=_down_z(height=0.5)),
+                              {"enabled": True, "band_radius_m": [0.10, 0.30],
+                               "band_yaw_deg": [-45, 45]})
+    stats = gate.band([0.0] * 6, surface_z=0.0)
+    assert stats["points"] > 0
+    assert 0.0 <= stats["central_ratio"] <= 1.0

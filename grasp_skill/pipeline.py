@@ -425,7 +425,8 @@ class Pipeline:
     # ------------------------------------------------------------ 批量观察
     def _batch_config(self) -> dict:
         """归一化 look_batch 配置（坏值回默认、永不抛异常）。"""
-        cfg = {"enabled": True, "max_images": 6}
+        cfg = {"enabled": True, "max_images": 6,
+               "reaim_enabled": True, "reaim_deg": 8.0}
         raw = self.look_batch_config
         if not isinstance(raw, dict):
             return cfg
@@ -435,6 +436,14 @@ class Pipeline:
         max_images = raw.get("max_images", 6)
         if isinstance(max_images, int) and not isinstance(max_images, bool) and max_images > 0:
             cfg["max_images"] = min(int(max_images), 8)     # 服务端硬上限 8
+        reaim_enabled = raw.get("reaim_enabled", True)
+        if isinstance(reaim_enabled, bool):
+            cfg["reaim_enabled"] = reaim_enabled
+        reaim_deg = raw.get("reaim_deg", 8.0)
+        if isinstance(reaim_deg, (int, float)) and not isinstance(reaim_deg, bool):
+            deg = float(reaim_deg)
+            if np.isfinite(deg) and deg > 0.0:
+                cfg["reaim_deg"] = float(min(max(deg, 2.0), 30.0))
         return cfg
 
     def _batch_poses(self) -> list:
@@ -526,6 +535,9 @@ class Pipeline:
         except vision_service.VisionError as error:
             log.warning("批量观察：%d 张一起问也没量出来（%s），回退一眼一调",
                         len(shots), error)
+            retry = self._reaim_after_clipped(shots, str(error), result)
+            if retry[0] is not None:
+                return retry
             return None, None
 
         batch = measured.get("_batch") if isinstance(measured, dict) else None
@@ -553,6 +565,59 @@ class Pipeline:
                  len(shots), "、".join(s["name"] for s in shots),
                  chosen["name"], elapsed)
         return look, look["batch"]
+
+    def _reaim_after_clipped(self, shots: list, message: str, result: dict) -> tuple:
+        """批量观察全失败后，就地改一下取景再单帧问一次（最多两个方向）。
+
+        「框贴到画面边上了」是这套系统最常见的失败：物体在画面边缘，VLM 不愿意给框。
+        整轮回退一眼一调要把每个锚点再走一遍（几十秒），而换个俯仰角重拍一张往往就成了。
+        做法：拿第一站（标称位）的关节角，J2 先减 `reaim_deg`（压低视线，把远处的东西
+        拉进画面中央），不行再反向加一次；每次只 `capture` 一帧、只问单帧 `locate`。
+        成功就用**那一站**实际相机位姿换算到基座系；两次都不成就回原来的回退路径。
+
+        Returns:
+            (look, info) 或 (None, None)
+        """
+        cfg = self._batch_config()
+        if not cfg["reaim_enabled"] or not shots:
+            return None, None
+        base = shots[0]
+        base_joints = [float(v) for v in base["joints_deg"]]
+        attempts = []
+        for sign in (-1.0, 1.0):
+            joints = list(base_joints)
+            joints[1] = float(min(max(joints[1] + sign * cfg["reaim_deg"], 0.0), 180.0))
+            if abs(joints[1] - base_joints[1]) < 1e-6:       # 顶到关节限位，没得改
+                continue
+            label = "2-look-reaim%+d" % int(sign * cfg["reaim_deg"])
+            try:
+                self.servo(joints)
+                state = self.client.state()
+                snapshot = self.vision.capture(label=label)
+                measured = self.vision.locate(target=self._target_name())
+            except Exception as error:                       # noqa: BLE001 —— 试错路径，失败就换方向
+                attempts.append({"label": label, "ok": False,
+                                 "why": "%s: %s" % (type(error).__name__, error)})
+                log.info("批量观察：改取景 %s 也没成（%s）", label, error)
+                continue
+            camera_base = np.asarray(state["camera_pose"], dtype=float)
+            look = self._observation_from_measured(measured, camera_base, label)
+            look["batch"] = {"pose": label, "index": 0, "tried": 1, "names": [label],
+                             "joints_deg": [round(float(v), 2) for v in joints],
+                             "reaim_from": base["name"],
+                             "snapshot_id": snapshot,
+                             "attempts": attempts}
+            result.setdefault("stages", {})["look_reaim"] = {
+                "from": base["name"], "pose": label,
+                "reaim_deg": float(sign * cfg["reaim_deg"]),
+                "joints_deg": look["batch"]["joints_deg"],
+                "attempts": attempts, "message": message[:200]}
+            log.info("批量观察：%d 张一起问没量出来，改取景（%s，J2 %+.0f°）后单帧问一次成了",
+                     len(shots), label, sign * cfg["reaim_deg"])
+            return look, look["batch"]
+        result.setdefault("stages", {})["look_reaim"] = {
+            "from": base["name"], "attempts": attempts, "message": message[:200]}
+        return None, None
 
     def _observe(self, result: dict) -> tuple:
         """第 1、2 步：去拍照位看一眼；看不准、且是"这一眼没量出来"那类失败，才换几个

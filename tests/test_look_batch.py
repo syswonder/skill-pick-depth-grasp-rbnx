@@ -146,7 +146,8 @@ def make_rig(anchors=(), vision=None, batch_config=None, look_results=None):
 
 def test_batch_config_defaults_and_clamp():
     rig = make_rig()
-    assert rig.pipeline._batch_config() == {"enabled": True, "max_images": 6}
+    assert rig.pipeline._batch_config() == {"enabled": True, "max_images": 6,
+                                            "reaim_enabled": True, "reaim_deg": 8.0}
 
     rig.pipeline.look_batch_config = {"enabled": False, "max_images": 99}
     cfg = rig.pipeline._batch_config()
@@ -155,6 +156,17 @@ def test_batch_config_defaults_and_clamp():
     rig.pipeline.look_batch_config = {"enabled": "yes", "max_images": "6"}
     cfg = rig.pipeline._batch_config()                          # 坏类型回默认
     assert cfg["enabled"] is True and cfg["max_images"] == 6
+
+    # 重新取景的角度也要夹在 [2, 30]°，坏值回默认
+    rig.pipeline.look_batch_config = {"reaim_deg": 99}
+    assert rig.pipeline._batch_config()["reaim_deg"] == 30.0
+    rig.pipeline.look_batch_config = {"reaim_deg": -3}
+    assert rig.pipeline._batch_config()["reaim_deg"] == 8.0
+    rig.pipeline.look_batch_config = {"reaim_deg": "8", "reaim_enabled": "yes"}
+    cfg = rig.pipeline._batch_config()
+    assert cfg["reaim_deg"] == 8.0 and cfg["reaim_enabled"] is True
+    rig.pipeline.look_batch_config = {"reaim_enabled": False}
+    assert rig.pipeline._batch_config()["reaim_enabled"] is False
 
 
 # ---------------------------------------------------------------------------
@@ -275,4 +287,104 @@ def test_single_pose_does_not_use_batch(monkeypatch):
     rig.pipeline.vision = vision
     rig.pipeline._observe({"ok": False, "stages": {}})
     assert vision.captures == []
+    assert rig.look_labels == ["2-look-photo"]
+
+
+# ---------------------------------------------------------------------------
+# 贴边 → 就地重新取景（J2 抬/压 reaim_deg）
+# ---------------------------------------------------------------------------
+
+class ReaimVision:
+    """批量请求失败；单帧 locate 前 N 次失败（验证"改取景再问一次"）。"""
+
+    def __init__(self, locate_ok_after=0):
+        self.captures = []
+        self.batches = 0
+        self.locate_calls = 0
+        self.locate_ok_after = int(locate_ok_after)
+
+    def capture(self, label=""):
+        self.captures.append(str(label))
+        return "snap-%d" % len(self.captures)
+
+    def locate_batch(self, target="", snapshot_ids=None, max_images=0):
+        self.batches += 1
+        raise vision_service.VisionError(
+            "批量里目标框贴到画面边上了（[765.4, 0.0, 855.0, 231.8]）", kind="measurement")
+
+    def locate(self, target=""):
+        self.locate_calls += 1
+        if self.locate_calls <= self.locate_ok_after:
+            raise vision_service.VisionError("目标不在腕上相机的画面里", kind="measurement")
+        return measured_payload()
+
+
+def _look_ok():
+    return {"ok": True, "report": None, "top_point": np.zeros(3),
+            "plane": {"point": np.zeros(3), "normal": np.array([0.0, 0.0, 1.0])},
+            "long_axis": np.array([1.0, 0.0, 0.0]),
+            "closing": np.array([0.0, 1.0, 0.0]),
+            "camera_base": np.eye(4)}
+
+
+def _pretend_nominal(rig):
+    """标称位用一份真实的关节角（fakes 默认全 0，J2 减 8 会被限位夹回 0 而不产生位移）。"""
+    rig.calib.observe_joints = [1.13, 86.36, -97.62, 6.34, 69.99, 0.0]
+    rig.client.joints_deg = list(rig.calib.observe_joints)
+
+
+def test_reaim_retries_with_lowered_j2_after_clipped_box(monkeypatch):
+    rig = make_rig(anchors=[[10.0, 40.0, 0.0, 0.0, 0.0, 0.0]])
+    monkeypatch.setattr(pipeline, "observe_scan", StubScan())
+    _pretend_nominal(rig)
+    vision = ReaimVision(locate_ok_after=0)
+    rig.pipeline.vision = vision
+
+    result = {"ok": False, "stages": {}}
+    look, stage = rig.pipeline._observe(result)
+
+    assert look["ok"] is True
+    assert vision.batches == 1                        # 先按批量问过一次
+    assert vision.captures == ["标称位", "锚点 1", "2-look-reaim-8"]
+    assert vision.locate_calls == 1                   # 改取景后单帧一次就成
+    assert rig.look_labels == []                      # 没走整轮一眼一调
+    assert rig.client.moves[-1][1] == rig.calib.observe_joints[1] - 8.0
+    assert rig.client.moves[-1][0] == rig.calib.observe_joints[0]     # 其余关节不动
+    assert look["batch"]["pose"] == "2-look-reaim-8"
+    assert look["batch"]["reaim_from"] == "标称位"
+    assert result["stages"]["look_reaim"]["from"] == "标称位"
+    assert stage["batch"]["pose"] == "2-look-reaim-8"
+
+
+def test_reaim_tries_opposite_direction_then_falls_back(monkeypatch):
+    rig = make_rig(anchors=[[10.0, 40.0, 0.0, 0.0, 0.0, 0.0]],
+                   look_results=[_look_ok()])
+    monkeypatch.setattr(pipeline, "observe_scan", StubScan())
+    _pretend_nominal(rig)
+    vision = ReaimVision(locate_ok_after=99)          # 两个方向都失败
+    rig.pipeline.vision = vision
+
+    result = {"ok": False, "stages": {}}
+    rig.pipeline._observe(result)
+
+    assert vision.captures == ["标称位", "锚点 1", "2-look-reaim-8", "2-look-reaim+8"]
+    assert vision.locate_calls == 2
+    assert rig.look_labels == ["2-look-photo"]        # 两次都没成 → 回原回退路径
+    attempts = result["stages"]["look_reaim"]["attempts"]
+    assert len(attempts) == 2 and all(a["ok"] is False for a in attempts)
+
+
+def test_reaim_disabled_goes_straight_to_fallback(monkeypatch):
+    rig = make_rig(anchors=[[10.0, 40.0, 0.0, 0.0, 0.0, 0.0]],
+                   batch_config={"enabled": True, "reaim_enabled": False},
+                   look_results=[_look_ok()])
+    monkeypatch.setattr(pipeline, "observe_scan", StubScan())
+    _pretend_nominal(rig)
+    vision = ReaimVision(locate_ok_after=0)
+    rig.pipeline.vision = vision
+
+    rig.pipeline._observe({"ok": False, "stages": {}})
+
+    assert vision.captures == ["标称位", "锚点 1"]     # 没有额外取景
+    assert vision.locate_calls == 0
     assert rig.look_labels == ["2-look-photo"]

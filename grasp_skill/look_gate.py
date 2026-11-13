@@ -53,10 +53,19 @@ GATE_DEFAULTS = {
     "min_cells": 3,
     # 可见格数 —— 把覆盖最大的视角排到前面先看（早停收益最大）。
     "order_by_coverage": True,
+    # ---- 抓取带贴边预判 ----
+    # 实测失败里绝大多数是「目标框贴到画面边上了」：物体停在画面顶边/被切掉，VLM 给不出完整框。
+    # 能不能拍全，在走位之前就能用 FK 算出来：底座前方典型抓取距离那一圈桌面，
+    # 投进像面落在中央多大一块区域里。
+    "band_radius_m": [0.40, 0.70],     # 典型抓取带（底座系半径，米）
+    "band_yaw_deg": [-45.0, 45.0],     # 只算身前这一扇
+    "band_center_frac": 0.70,          # 「画面中央」取像面的 70%
+    "min_band_center_ratio": 0.35,     # 抓取带落进中央的比例低于这个 → 判「会贴边」，跳过
 }
 
-_NUM_KEYS = ("margin_px", "grid_m", "min_new_ratio", "min_cells", "z_tolerance_m")
-_PAIR_KEYS = ("image_size", "fov_deg", "radius_m")
+_NUM_KEYS = ("margin_px", "grid_m", "min_new_ratio", "min_cells", "z_tolerance_m",
+             "band_center_frac", "min_band_center_ratio")
+_PAIR_KEYS = ("image_size", "fov_deg", "radius_m", "band_radius_m", "band_yaw_deg")
 
 
 def _as_bool(value, default: bool) -> bool:
@@ -121,6 +130,14 @@ def merged_config(config=None) -> dict:
     if merged["min_cells"] < 1:
         merged["min_cells"] = 1
     merged["min_new_ratio"] = min(max(merged["min_new_ratio"], 0.0), 1.0)
+
+    low, high = merged["band_radius_m"]
+    if not (0.0 < low < high):
+        log.warning("look_gate.band_radius_m=%r 不合理，回默认", merged["band_radius_m"])
+        merged["band_radius_m"] = list(GATE_DEFAULTS["band_radius_m"])
+    merged["band_yaw_deg"] = sorted(merged["band_yaw_deg"])
+    merged["band_center_frac"] = min(max(merged["band_center_frac"], 0.2), 1.0)
+    merged["min_band_center_ratio"] = min(max(merged["min_band_center_ratio"], 0.0), 1.0)
     return merged
 
 
@@ -158,10 +175,16 @@ class ViewGate:
         self.kept = 0
         if self.enabled:
             low, high = self.config["radius_m"]
+            band_low, band_high = self.config["band_radius_m"]
             log.info("几何预筛开启：工作区 r=%.2f–%.2f m、网格 %.0f cm、"
-                     "新格阈值 %.0f%%，看不到/重复的观察位直接跳过（不走位、不调 VLM）",
+                     "新格阈值 %.0f%%、抓取带 r=%.2f–%.2f m 需落进画面中央 %.0f%%"
+                     "（低于 %.0f%% 判贴边）——看不到/会贴边/重复的观察位直接跳过"
+                     "（不走位、不调 VLM）",
                      low, high, self.config["grid_m"] * 100.0,
-                     self.config["min_new_ratio"] * 100.0)
+                     self.config["min_new_ratio"] * 100.0,
+                     band_low, band_high,
+                     self.config["band_center_frac"] * 100.0,
+                     self.config["min_band_center_ratio"] * 100.0)
         else:
             log.info("几何预筛关闭（look_gate.enabled=false）：按规划器的观察位照看")
 
@@ -227,6 +250,47 @@ class ViewGate:
             cells.add((int(math.floor(x / step)), int(math.floor(y / step))))
         return cells, int(np.count_nonzero(inside))
 
+    # ------------------------------------------------------------------ 抓取带
+    def band(self, joints_deg, surface_z):
+        """典型抓取带（底座前方 0.40–0.70 m）投进像面后落在哪。
+
+        Returns:
+            {"points": 带内总点数, "inside": 入画点数, "central_ratio": 中央占比,
+             "v_range": (v_min, v_max), "u_range": (u_min, u_max)}，都归一化到 0..1。
+        """
+        K, (width, height) = self._matrix()
+        camera = self._camera_in_base(joints_deg)
+        low, high = self.config["band_radius_m"]
+        yaw_low, yaw_high = self.config["band_yaw_deg"]
+        radii = np.arange(low, high + 1e-9, 0.02)
+        yaws = np.deg2rad(np.linspace(yaw_low, yaw_high, 19))
+        rr, yy = np.meshgrid(radii, yaws, indexing="ij")
+        points = np.stack([rr * np.cos(yy), rr * np.sin(yy),
+                           np.full(rr.shape, float(surface_z))], axis=-1).reshape(-1, 3)
+        inverse = np.linalg.inv(camera)
+        cam = (inverse @ np.column_stack([points, np.ones(len(points))]).T).T[:, :3]
+        front = cam[:, 2] > 0.05
+        stats = {"points": int(len(points)), "inside": 0, "central_ratio": 0.0,
+                 "v_range": (float("nan"), float("nan")),
+                 "u_range": (float("nan"), float("nan"))}
+        if np.count_nonzero(front) < max(4, int(0.10 * len(points))):
+            return stats
+        uv = (K @ cam[front].T).T
+        u = uv[:, 0] / uv[:, 2]
+        v = uv[:, 1] / uv[:, 2]
+        inside = (u >= 0) & (u <= width - 1) & (v >= 0) & (v <= height - 1)
+        stats["inside"] = int(np.count_nonzero(inside))
+        if not np.any(inside):
+            return stats
+        un, vn = u[inside] / width, v[inside] / height
+        half = float(self.config["band_center_frac"]) / 2.0
+        central = ((un >= 0.5 - half) & (un <= 0.5 + half)
+                   & (vn >= 0.5 - half) & (vn <= 0.5 + half))
+        stats["central_ratio"] = float(np.count_nonzero(central)) / float(len(points))
+        stats["v_range"] = (float(np.min(vn)), float(np.max(vn)))
+        stats["u_range"] = (float(np.min(un)), float(np.max(un)))
+        return stats
+
     # ------------------------------------------------------------------ 判据
     def screen(self, joints_deg, surface_z, dedupe: bool = True):
         """看一眼这个视角值不值得走。
@@ -239,10 +303,11 @@ class ViewGate:
                 所以锚点只做"是不是根本看不到"，不去重；自动规划的扫描位才去重。
 
         Returns:
-            {"ok": bool, "reason": str, "cells": set, "points": int, "new_ratio": float}
+            {"ok": bool, "reason": str, "cells": set, "points": int, "new_ratio": float,
+             "band": dict}
         """
         verdict = {"ok": True, "reason": "", "cells": set(), "points": 0,
-                   "new_ratio": 1.0}
+                   "new_ratio": 1.0, "band": None}
         if not self.enabled:
             return verdict
         try:
@@ -257,6 +322,26 @@ class ViewGate:
             verdict["reason"] = ("这个视角在几何上看不到工作区（%d 个采样点/0 格），"
                                  "跳过一次走位和一次 VLM" % points)
             return verdict
+
+        # 抓取带贴边：物体根本不会落在画面中央，问 VLM 只会得到「框贴到画面边上」。
+        try:
+            band = self.band(joints_deg, surface_z)
+        except Exception as error:                      # noqa: BLE001 —— fail-open
+            log.warning("look_gate 抓取带算不出来（%s: %s），照常看",
+                        type(error).__name__, error)
+            band = None
+        if band is not None:
+            verdict["band"] = band
+            if band["inside"] > 0 and band["central_ratio"] < float(
+                    self.config["min_band_center_ratio"]):
+                verdict["ok"] = False
+                verdict["reason"] = ("这个位姿把抓取带顶到画面边缘了（中央占比 %.0f%% < "
+                                     "%.0f%%，v=%.2f–%.2f）——拍出来多半是「框贴边」，"
+                                     "跳过" % (100.0 * band["central_ratio"],
+                                              100.0 * float(self.config["min_band_center_ratio"]),
+                                              band["v_range"][0], band["v_range"][1]))
+                return verdict
+
         fresh = cells - self.seen
         verdict["new_ratio"] = (len(fresh) / float(len(cells))) if cells else 0.0
         if (dedupe and self.seen
