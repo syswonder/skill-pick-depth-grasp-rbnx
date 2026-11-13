@@ -27,6 +27,13 @@ try:
 except ImportError:                              # 只可能是没同步到旧包的部署
     observe_scan = None
 
+# 几何预筛：发 VLM 之前先用 FK + 内参 + 支撑面算一眼"这个视角能不能看到工作区"，
+# 看不到就不走位、不调 VLM。和扫描本身一样是补救层：模块缺失或算不出来都 fail-open。
+try:
+    import look_gate
+except ImportError:
+    look_gate = None
+
 # 与技能其它模块同一个 logger，落在同一个技能日志里（见 atlas_bridge）
 log = logging.getLogger("depth_grasp")
 
@@ -144,7 +151,9 @@ class Pipeline:
     """一条抓取流程。走位回调（servo）由外面注入；"看"那一步打给视觉服务。"""
 
     def __init__(self, client, calib, servo, scene: dict, out_dir: Path,
-                 vision=None, observe_scan_config: dict | None = None):
+                 vision=None, observe_scan_config: dict | None = None,
+                 look_gate_config: dict | None = None,
+                 look_batch_config: dict | None = None):
         self.client = client
         self.calib = calib
         # 视觉客户端（grasp_skill.vision_service.VisionClient）。"看"那一步（取帧、
@@ -154,6 +163,17 @@ class Pipeline:
         # 合并发生在规划那一步（observe_scan.merged_config），好处是清单里只写要改的那几个键，
         # 而且"哪些键有默认值"只有插件那一处定义。
         self.observe_scan_config = dict(observe_scan_config or {})
+        # 几何预筛（部署清单的 look_gate 块）。默认值在 grasp_skill/look_gate.py 里合并，
+        # 这里只收原样；模块不在（旧包）就当没有这一层。
+        self.look_gate_config = dict(look_gate_config or {})
+        # 批量观察（部署清单的 look_batch 块）：把候选观察位一排拍完（只钉帧、不调 VLM），
+        # 最后**一张请求**带 N 张图问大模型"哪张最清楚"，再按被选中那帧的相机位姿换算。
+        # 关掉/服务端不支持/拍失败时自动退回「一眼一调」的老路径（见 _observe_batch）。
+        self.look_batch_config = dict(look_batch_config or {})
+        if look_gate is None:
+            self.gate = None
+        else:
+            self.gate = look_gate.ViewGate(calib, self.look_gate_config)
         # 阶段计时：_mark_stage 是流水线里确定的阶段边界（1-hover / 2-detect /
         # 3-descend / 4-closed / 5-lift），在那里打点，相邻两点的时间差就是这个
         # 阶段花了多久。想知道"一轮的时间去哪了"看这个，别看函数级的 profiler——
@@ -296,7 +316,15 @@ class Pipeline:
             return {"ok": False, "why": str(error), "kind": getattr(error, "kind", None),
                     "retryable": retryable_measurement_failure(error)}
 
-        # 相机系 → 基座系。点要转也要平；方向（法线、长轴、闭合）只转；宽度是标量不用动。
+        return self._observation_from_measured(measured, camera_base, label)
+
+    def _observation_from_measured(self, measured: dict, camera_base, label: str) -> dict:
+        """把服务量回来的**相机系**结果搬成基座系的一条观察结论。
+
+        `_look`（一眼一调）和批量模式（`_observe_batch`：拍完 N 张再问一次）共用这一段。
+        关键：`camera_base` 必须是**拍这一帧时**的相机位姿——批量模式里臂已经离开那一站了，
+        用当前位姿去换算会把结果整体挪几十厘米。
+        """
         rotation = np.asarray(camera_base, dtype=float)[:3, :3]
         top_point = to_base(camera_base, measured["top_point"])
         plane_point = to_base(camera_base, measured["support"]["point"])
@@ -326,6 +354,26 @@ class Pipeline:
             "report": diagnostics,
             "request_id": measured.get("request_id"),
         }
+
+    # ------------------------------------------------------------ 几何预筛
+    def _gate_screen(self, joints_deg, surface_z, dedupe: bool = True):
+        """这一眼值不值得走：None = 没装/算不出来（照常看）。"""
+        if self.gate is None:
+            return None
+        try:
+            return self.gate.screen(joints_deg, surface_z, dedupe=dedupe)
+        except Exception as error:                   # noqa: BLE001 —— fail-open
+            log.warning("几何预筛出错（%s: %s），这一眼照常看", type(error).__name__, error)
+            return None
+
+    def _gate_mark(self, joints_deg, surface_z) -> None:
+        """记下这个视角看过的桌面（供后面去重）。"""
+        if self.gate is None:
+            return
+        try:
+            self.gate.mark(joints_deg, surface_z)
+        except Exception:                            # noqa: BLE001
+            pass
 
     @staticmethod
     def _pose_seen(joints_deg, seen_poses) -> bool:
@@ -373,6 +421,138 @@ class Pipeline:
             log.warning("估支撑面高度出错（%s: %s）", type(error).__name__, error)
             return None
         return None if value is None else float(value)
+
+    # ------------------------------------------------------------ 批量观察
+    def _batch_config(self) -> dict:
+        """归一化 look_batch 配置（坏值回默认、永不抛异常）。"""
+        cfg = {"enabled": True, "max_images": 6}
+        raw = self.look_batch_config
+        if not isinstance(raw, dict):
+            return cfg
+        enabled = raw.get("enabled", True)
+        if isinstance(enabled, bool):
+            cfg["enabled"] = enabled
+        max_images = raw.get("max_images", 6)
+        if isinstance(max_images, int) and not isinstance(max_images, bool) and max_images > 0:
+            cfg["max_images"] = min(int(max_images), 8)     # 服务端硬上限 8
+        return cfg
+
+    def _batch_poses(self) -> list:
+        """批量模式要拍的候选位姿：标称位 + 清单里人示教/指定的锚点。
+
+        **只拍锚点，不拍自动规划位**：规划位需要"支撑面高度"先验，而那个先验来自一次
+        成功测量；批量模式在问模型之前根本没有测量结果，硬拿配置里的老高度去规划，会把
+        后面的位姿全打到错误的高度上（这份清单的 table_height_m 实测比现场低 0.39 m）。
+        """
+        poses = [("标称位", [float(v) for v in self._photo_pose()])]
+        anchors = []
+        if observe_scan is not None:
+            try:
+                anchors = list(observe_scan.merged_config(
+                    self.observe_scan_config).get("anchors_deg") or [])
+            except Exception as error:               # noqa: BLE001 —— 配置坏了就只拍标称位
+                log.warning("批量观察：observe_scan 配置不合法（%s: %s），只拍标称位",
+                            type(error).__name__, error)
+                anchors = []
+        else:
+            try:
+                anchors = list(self.observe_scan_config.get("anchors_deg") or [])
+            except Exception:                        # noqa: BLE001
+                anchors = []
+        seen = [poses[0][1]]
+        for order, joints in enumerate(anchors, start=1):
+            try:
+                joints = [float(v) for v in joints]
+            except (TypeError, ValueError):
+                continue
+            if len(joints) != 6 or not all(np.isfinite(joints)):
+                continue
+            if self._pose_seen(joints, seen):
+                continue
+            seen.append(joints)
+            poses.append(("锚点 %d" % order, joints))
+        return poses
+
+    def _observe_batch(self, result: dict):
+        """拍完一排观察位，再**一次请求**把 N 张图发给大模型，让它挑最清楚的那张。
+
+        流程：逐个 `servo` 到候选位姿 → `vision.capture()` 只把帧钉在服务端（不花 token）
+        → 最后 `vision.locate_batch()` 带 N 张图问一次 → 选中第 i 张 → 用**第 i 张拍下时**
+        的相机位姿把结果换算到基座系（臂已经离开那一站了，不能用当前位置换算）。
+
+        Returns:
+            (look, info)：命中，look 是搬进基座系的结论、info 是给 stage 的记录；
+            (None, None)：没开 / 服务端不支持 / 拍失败 / 一张都没看清 —— 调用方回退
+            一眼一调的老路径（回退代价只是多走一趟标称位）。
+        """
+        cfg = self._batch_config()
+        if not cfg["enabled"]:
+            return None, None
+        if self.vision is None or not hasattr(self.vision, "capture"):
+            return None, None
+        try:
+            poses = self._batch_poses()
+        except Exception as error:                   # noqa: BLE001 —— 拍照位都取不到就没戏
+            log.warning("批量观察：取候选位姿出错（%s: %s），回退一眼一调",
+                        type(error).__name__, error)
+            return None, None
+        if len(poses) < 2:
+            return None, None        # 只有标称位一个时批量省不了 token，也没意义
+
+        started = time.monotonic()
+        shots = []
+        for name, joints in poses:
+            try:
+                self.servo(joints)
+                state = self.client.state()
+                snapshot = self.vision.capture(label=name)
+            except vision_service.VisionError as error:
+                log.warning("批量观察：拍「%s」失败（%s），回退一眼一调", name, error)
+                return None, None
+            except Exception as error:               # noqa: BLE001 —— 伺服/状态话题失败
+                log.warning("批量观察：走到「%s」失败（%s: %s），回退一眼一调",
+                            name, type(error).__name__, error)
+                return None, None
+            shots.append({"name": name,
+                          "joints_deg": [float(v) for v in state["joints_deg"]],
+                          "camera_base": np.asarray(state["camera_pose"], dtype=float),
+                          "snapshot_id": snapshot})
+
+        try:
+            measured = self.vision.locate_batch(
+                target=self._target_name(),
+                snapshot_ids=[s["snapshot_id"] for s in shots],
+                max_images=cfg["max_images"])
+        except vision_service.VisionError as error:
+            log.warning("批量观察：%d 张一起问也没量出来（%s），回退一眼一调",
+                        len(shots), error)
+            return None, None
+
+        batch = measured.get("_batch") if isinstance(measured, dict) else None
+        batch = batch if isinstance(batch, dict) else {}
+        try:
+            index = int(batch.get("best_index", -1))
+        except (TypeError, ValueError):
+            index = -1
+        if not 0 <= index < len(shots):
+            index = 0
+        chosen = shots[index]
+        self._capture = {"state": {"joints_deg": chosen["joints_deg"],
+                                   "camera_pose": chosen["camera_base"].tolist(),
+                                   "batch_index": index}}
+        look = self._observation_from_measured(
+            measured, chosen["camera_base"], "2-look-batch")
+        elapsed = time.monotonic() - started
+        look["batch"] = {"pose": chosen["name"], "index": index,
+                         "tried": len(shots),
+                         "names": [s["name"] for s in shots],
+                         "joints_deg": [round(float(v), 2) for v in chosen["joints_deg"]],
+                         "elapsed_s": round(elapsed, 3)}
+        result["stages"]["look_batch"] = dict(look["batch"])
+        log.info("批量观察：拍了 %d 张（%s）→ 一次请求，模型选中「%s」，用时 %.1f s",
+                 len(shots), "、".join(s["name"] for s in shots),
+                 chosen["name"], elapsed)
+        return look, look["batch"]
 
     def _observe(self, result: dict) -> tuple:
         """第 1、2 步：去拍照位看一眼；看不准、且是"这一眼没量出来"那类失败，才换几个
@@ -426,7 +606,18 @@ class Pipeline:
             result["stages"]["photo"]["look_joints_deg"] = [
                 round(float(v), 2) for v in self.client.state()["joints_deg"]]
 
-        # ---- 2. 拍照检测：物体在哪、承托面朝哪 ----
+        # ---- 2. 批量观察（可选）：先把候选位姿一排拍完，再一次请求问大模型 ----
+        #   命中就直接返回（省掉"每拍一张问一次"的往返）；没量出来再走下面的一眼一调。
+        batch_look, batch_info = self._observe_batch(result)
+        if batch_look is not None and batch_look.get("ok"):
+            result["stages"]["look_photo"] = batch_look.get("report")
+            result["stages"]["photo"]["look_joints_deg"] = batch_info.get("joints_deg")
+            return batch_look, stage(
+                batch=batch_info,
+                notes=["批量观察：拍 %d 张后一次请求，选中「%s」"
+                       % (batch_info.get("tried"), batch_info.get("pose"))])
+
+        # ---- 3. 拍照检测：物体在哪、承托面朝哪 ----
         look = self._look("2-look-photo")
         result["stages"]["look_photo"] = look.get("report")
         snap_look_joints()
@@ -513,10 +704,19 @@ class Pipeline:
                     record["look"] = {"skipped": "这个位姿前面已经看过，不再看第二眼"}
                     record["notes"].append("锚点跟已经看过的位姿相同：跳过它自己那一照，只围它扫")
                 else:
-                    self.servo(anchor_joints)
-                    moved = True
-                    seen_poses.append(list(anchor_joints))
-                    look = self._look("2-look-anchor-%d" % anchor_index)
+                    # 锚点是人挑的角度：只判"根本看不到"，不去重（去重会把它们当成重复）。
+                    verdict = self._gate_screen(anchor_joints, surface_z, dedupe=False)
+                    if verdict is not None and not verdict["ok"]:
+                        record["look"] = {"skipped": verdict["reason"]}
+                        record["notes"].append(verdict["reason"])
+                        log.info("%s 几何预筛跳过这一照：%s", anchor_name,
+                                 verdict["reason"])
+                    else:
+                        achieved = self.servo(anchor_joints)
+                        self._gate_mark(achieved if achieved else anchor_joints, surface_z)
+                        moved = True
+                        seen_poses.append(list(anchor_joints))
+                        look = self._look("2-look-anchor-%d" % anchor_index)
                     result["stages"]["look_photo"] = look.get("report")
                     snap_look_joints()
                     record["look"] = {"ok": bool(look["ok"]), "why": look.get("why")}
@@ -545,6 +745,12 @@ class Pipeline:
                                            % estimated)
             record["surface_z_m"] = (None if anchor_surface_z is None
                                      else round(float(anchor_surface_z), 4))
+            # 部署配置里可以关掉"备用观察位"（plan_views: false）：只拍锚点本身，
+            # 不再围绕它规划扫描位。批量观察模式本来也不含扫描位，两边行为就一致了。
+            if self.observe_scan_config.get("plan_views") is False:
+                record["notes"].append("已按部署配置关闭备用观察位（只拍这个锚点本身）")
+                log.info("%s：plan_views=false，不做备用观察位扫描", anchor_name)
+                continue
             try:
                 plan = observe_scan.plan_views(self.calib, anchor_joints,
                                                float(anchor_surface_z), config)
@@ -555,6 +761,14 @@ class Pipeline:
                                        % (type(error).__name__, error))
                 continue
             record["planned"] = list(plan.get("views") or [])
+            # 覆盖大的先看：早停省下来的就是后面几眼的时间。
+            if self.gate is not None and record["planned"]:
+                try:
+                    record["planned"] = self.gate.order(record["planned"],
+                                                        anchor_surface_z)
+                except Exception as error:           # noqa: BLE001 —— fail-open
+                    log.warning("几何预筛排序出错（%s: %s），按规划器原序",
+                                type(error).__name__, error)
             record["notes"].extend(plan.get("notes") or [])
             if not plan.get("ok") or not record["planned"]:
                 if plan.get("ok"):
@@ -572,7 +786,18 @@ class Pipeline:
                     continue
                 label = ("2-look-scan-%d" % view_index if anchor_index == 0
                          else "2-look-anchor%d-scan-%d" % (anchor_index, view_index))
-                self.servo(target)
+                verdict = self._gate_screen(target, anchor_surface_z)
+                if verdict is not None and not verdict["ok"]:
+                    record["notes"].append("第 %d 个扫描位几何预筛跳过：%s"
+                                           % (view_index + 1, verdict["reason"]))
+                    attempts.append({
+                        "anchor_index": anchor_index, "index": view_index,
+                        "joints_deg": [round(float(v), 2) for v in target],
+                        "ok": False, "skipped": verdict["reason"]})
+                    log.info("%s 几何预筛跳过：%s", label, verdict["reason"])
+                    continue
+                achieved = self.servo(target)
+                self._gate_mark(achieved if achieved else target, anchor_surface_z)
                 moved = True
                 seen_poses.append(target)
                 look = self._look(label)
@@ -640,6 +865,7 @@ class Pipeline:
             winning_index=(winning_view if winning_view is not None and winning_view >= 0
                            else None),
             planned=list(focus["planned"]), notes=notes, attempts=attempts,
+            look_gate=(None if self.gate is None else self.gate.summary()),
             returned_to_nominal=(winning_anchor is None and moved))
 
     # 规划被拒（够不着/太斜/横向差太多）时，最多再换几个观察位重新规划一次。
@@ -672,6 +898,8 @@ class Pipeline:
         会忽略不认识的键，所以这里直接读原始配置。
         """
         if observe_scan is None:
+            return []
+        if self.observe_scan_config.get("plan_views") is False:
             return []
         try:
             limit = int(self.observe_scan_config.get("plan_retry_views",
@@ -806,6 +1034,23 @@ class Pipeline:
                                  target_rotation,
                                  rounds=3, n_starts=8, tolerance_m=HOVER_TOLERANCE_M)
         actual_joints = list(self.client.state()["joints_deg"])
+        if not walked.get("ok"):
+            # 悬停没走到位时必须判失败：以前这里不看 move_tip 的 ok，臂一步没动也照样
+            # 打「悬停到位」，然后下爪那一步按一个根本没到过的起点去解 IK，整轮作废。
+            # 实测（2026-11-12 21:12，臂处于示教模式）：误差 308 mm、姿态差 74°，
+            # 日志仍写「悬停到位」。
+            error_mm = (walked.get("error_m") or 0.0) * 1000.0
+            last = (walked.get("history") or [{}])[-1]
+            commanded = [round(float(v), 1) for v in (last.get("commanded_joints_deg") or [])]
+            actual = [round(float(v), 1) for v in actual_joints]
+            return {"ok": False, "failure_kind": None,
+                    "error_mm": error_mm,
+                    "joints_deg": actual_joints,
+                    "history": walked.get("history"),
+                    "why": ("悬停没走到位：误差 %.0f mm（判据 %.0f mm）。命令 %s，实到 %s——"
+                            "臂没跟指令走。多半是示教模式/未使能/急停/关节被挡，"
+                            "先在山海臂示教器上退回 CAN 模式再试。"
+                            % (error_mm, HOVER_TOLERANCE_M * 1000.0, commanded, actual))}
         actual_rotation = self.calib.flange(actual_joints)[:3, :3]
         # 记下**这一站站成的姿态**、它跟这一站目标姿态差多少度（伺服残差），以及每一刀
         # 的完整过程。下爪那一步用的是**另一套**目标姿态（规划解出来的那套），两者差多少

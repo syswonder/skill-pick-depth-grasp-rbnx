@@ -1,24 +1,26 @@
-# Description: 抓取技能用的最小底盘客户端——站/趴/前进，走底盘原语的 MCP（gRPC）。
+# Description: 抓取技能用的最小底盘客户端——站/趴/前进，走底盘原语暴露的 MCP 能力。
 #
 # 为什么走 MCP 而不是直接发 /MOTION_STATE、/NAV_CMD：
 #   - 站立/趴下是原语私有契约（drdds MotionState），技能里不该复制那套协议；
 #   - chassis/move 自带"必须在 RL 导航模式"的检查和速度上限，直接发 /NAV_CMD
 #     会绕过这些保护。
 #
-# 端点由 atlas 解析（和 observe 技能同一套做法）：
-#   ATLAS.find_unique_capability(contract_id, transport="grpc")
-#   skill.connect_capability(view, contract_id, "grpc") -> channel.endpoint
+# 端点由 atlas 解析（和 `lynx_quadruped` 里调 `robonix/primitive/arm/home` 同一套做法）：
+#   ATLAS.find_unique_capability(contract_id, transport="mcp")
+#   skill.connect_capability(view, contract_id, "mcp") -> channel.endpoint
+# 端点是一个 streamable-HTTP MCP 端点（`http://host:port/mcp`），工具名就是能力名：
+#   robonix/primitive/chassis/posture -> tool "posture"  ({"posture_name": "sit"})
+#   robonix/primitive/chassis/move    -> tool "move"     ({"command": {"forward_m": 0.2}})
 #
-# 服务名有历史包袱：当前原语注册的是 RobonixPrimitiveChassisPosture，旧版 codegen
-# 里叫 RobonixPrimitiveQuadrupedPosture。posture 调用两个都试（UNIMPLEMENTED 时换
-# 下一个），这样技能不依赖自己那份 codegen 是否刚重新生成过。
+# 2026-11-12 修：这里以前按 gRPC 解析（transport="grpc" + grpc 服务名），而原语注册的是
+# mcp —— atlas 恒无匹配，`open_chassis()` 直接打「底盘能力不可用（move=None,
+# posture=None）；退避重试关闭」，于是"够不着 → 回 home → 站立 → 前进 → 再趴下抓"
+# 这条退避链从来没跑过（现场 21:12 的日志）。改成 MCP 后工具名/入参见上面。
 from __future__ import annotations
 
 import json
 import logging
 import time
-
-import grpc
 
 from robonix_api import ATLAS
 
@@ -27,28 +29,109 @@ log = logging.getLogger("depth_grasp.chassis")
 MOVE_CONTRACT = "robonix/primitive/chassis/move"
 POSTURE_CONTRACT = "robonix/primitive/chassis/posture"
 
-_MOVE_SERVICE = "RobonixPrimitiveChassisMove"
-_POSTURE_SERVICES = ("RobonixPrimitiveChassisPosture",
-                     "RobonixPrimitiveQuadrupedPosture")
-
 
 def _clean_endpoint(endpoint: str) -> str:
-    """Normalize an atlas gRPC endpoint for grpcio."""
+    """Normalize an atlas MCP endpoint for urllib."""
     return (str(endpoint)
-            .removeprefix("http://").removeprefix("https://")
-            .replace("localhost", "127.0.0.1"))
+            .replace("localhost", "127.0.0.1")
+            .rstrip("/"))
+
+
+def _mcp_call(endpoint: str, tool: str, arguments: dict,
+              timeout_s: float) -> dict:
+    """最小 streamable-HTTP MCP 调用（initialize -> tools/call）。
+
+    返回工具结果里那段 JSON（`content[0].text`），失败时返回
+    `{"success": False, "detail": ...}` —— 调用方只看 dict，不处理异常。
+    """
+    import urllib.error
+    import urllib.parse
+    import urllib.request
+
+    base = endpoint if endpoint.startswith("http") else "http://" + endpoint
+    if not base.rstrip("/").endswith("/mcp"):
+        base = base.rstrip("/") + "/mcp"
+    session = {"id": None}
+
+    def post(body: dict, url: str | None = None, depth: int = 0) -> list:
+        target = url or base
+        payload = json.dumps(body).encode()
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+        }
+        if session["id"]:
+            headers["mcp-session-id"] = session["id"]
+        req = urllib.request.Request(target, data=payload, method="POST",
+                                     headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_s) as response:
+                session["id"] = response.headers.get("mcp-session-id",
+                                                     session["id"])
+                raw = response.read().decode()
+        except urllib.error.HTTPError as error:
+            # streamable-http 服务常把 /mcp 重定向到 /mcp/；urllib 只对 GET/HEAD
+            # 自动跟随，这里自己重放 POST。
+            location = error.headers.get("Location") if error.headers else None
+            if location and error.code in (301, 302, 303, 307, 308) and depth < 3:
+                return post(body, urllib.parse.urljoin(target, location), depth + 1)
+            raise
+        out = []
+        # 有的实现直接回 JSON，有的回 SSE（`data: {...}`）。
+        text = raw.strip()
+        if text and not text.startswith(("event:", "data:")):
+            try:
+                return [json.loads(text)]
+            except ValueError:
+                return []
+        for line in raw.splitlines():
+            if line.startswith("data: "):
+                try:
+                    out.append(json.loads(line[6:]))
+                except ValueError:
+                    continue
+        return out
+
+    try:
+        post({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+              "params": {"protocolVersion": "2024-11-05", "capabilities": {},
+                         "clientInfo": {"name": "depth_grasp", "version": "0"}}})
+        post({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        replies = post({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                        "params": {"name": tool, "arguments": arguments}})
+    except Exception as error:                       # noqa: BLE001
+        return {"success": False,
+                "detail": f"MCP {tool} 调用失败：{type(error).__name__}: {error}"}
+    for reply in replies:
+        result = (reply or {}).get("result") or {}
+        content = result.get("content") or []
+        for item in content:
+            text = item.get("text")
+            if not text:
+                continue
+            try:
+                return json.loads(text)
+            except ValueError:
+                return {"success": bool(result.get("isError") is False),
+                        "detail": text}
+        structured = result.get("structuredContent")
+        if isinstance(structured, dict):
+            inner = structured.get("result", structured)
+            if isinstance(inner, dict):
+                return inner
+    return {"success": False, "detail": f"no tool result: {replies!r}"}
 
 
 def resolve(skill, contract_id: str, timeout_s: float = 10.0) -> str | None:
-    """Resolve one capability's gRPC endpoint; None when unavailable."""
+    """Resolve one capability's MCP endpoint; None when unavailable."""
     deadline = time.monotonic() + timeout_s
     last_error = None
     while time.monotonic() < deadline:
         try:
             view = ATLAS.find_unique_capability(
-                contract_id=contract_id, transport="grpc")
-            channel = skill.connect_capability(view, contract_id, "grpc")
-            endpoint = channel.endpoint
+                contract_id=contract_id, transport="mcp")
+            channel = skill.connect_capability(view, contract_id, "mcp")
+            endpoint = getattr(channel, "endpoint", None)
             try:
                 channel.close()
             except Exception:                      # noqa: BLE001
@@ -63,6 +146,32 @@ def resolve(skill, contract_id: str, timeout_s: float = 10.0) -> str | None:
     return None
 
 
+def _move_status(reply: dict) -> tuple[bool, str]:
+    """把 ExecuteMoveCommand 的返回摊平成 (ok, message)。
+
+    返回体通常是 `{"status": "<json 字符串>"}`（proto 里 status 是
+    `String(data=json.dumps(obj))`），也见过 MCP 层展平成
+    `{"status": {"data": "..."}}` 或直接就 `{"status": "done"}`。
+    """
+    raw = reply.get("status", reply)
+    if isinstance(raw, dict):
+        raw = raw.get("data", raw)
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            return raw == "done", raw
+        if isinstance(parsed, dict):
+            raw = parsed
+        else:
+            return False, str(parsed)
+    if isinstance(raw, dict):
+        if raw.get("status") == "done":
+            return True, "done"
+        return False, str(raw.get("error") or raw)
+    return False, str(reply)
+
+
 class ChassisClient:
     """站/趴/前进。方法返回 (ok, message)，不抛异常给调用方。"""
 
@@ -70,64 +179,23 @@ class ChassisClient:
         self._move_endpoint = _clean_endpoint(move_endpoint)
         self._posture_endpoint = _clean_endpoint(posture_endpoint)
 
-    def _call(self, endpoint: str, path: str, request,
-              response_type, timeout_s: float):
-        channel = grpc.insecure_channel(endpoint)
-        try:
-            grpc.channel_ready_future(channel).result(timeout=5.0)
-            call = channel.unary_unary(
-                path,
-                request_serializer=type(request).SerializeToString,
-                response_deserializer=response_type.FromString,
-            )
-            return call(request, timeout=timeout_s)
-        finally:
-            channel.close()
-
     # ---------- posture ----------
 
     def set_posture(self, name: str, timeout_s: float = 30.0) -> tuple[bool, str]:
-        import quadruped_pb2
-
-        request = quadruped_pb2.SetPosture_Request(posture_name=str(name))
-        last_error = None
-        for service in _POSTURE_SERVICES:
-            try:
-                response = self._call(
-                    self._posture_endpoint,
-                    f"/robonix.contracts.{service}/SetPosture",
-                    request, quadruped_pb2.SetPosture_Response, timeout_s)
-            except grpc.RpcError as error:
-                last_error = error
-                if error.code() == grpc.StatusCode.UNIMPLEMENTED:
-                    continue
-                return False, f"{service}: {error.code().name}: {error.details()}"
-            return bool(response.success), str(response.message)
-        return False, f"没有可用的 posture 服务（{last_error}）"
+        reply = _mcp_call(self._posture_endpoint, "posture",
+                          {"posture_name": str(name)}, timeout_s)
+        if "success" in reply:
+            return bool(reply.get("success")), str(reply.get("message") or reply)
+        # 契约漂了也要把原文带出来，否则日志只有一句 "失败"
+        return False, f"posture 返回体异常：{json.dumps(reply, ensure_ascii=False)[:300]}"
 
     # ---------- move ----------
 
     def move_forward(self, meters: float,
                      timeout_s: float = 20.0) -> tuple[bool, str]:
-        import chassis_pb2
-
-        request = chassis_pb2.ExecuteMoveCommand_Request(
-            command=chassis_pb2.MoveCommand(forward_m=float(meters)))
-        try:
-            response = self._call(
-                self._move_endpoint,
-                f"/robonix.contracts.{_MOVE_SERVICE}/ExecuteMoveCommand",
-                request, chassis_pb2.ExecuteMoveCommand_Response, timeout_s)
-        except grpc.RpcError as error:
-            return False, f"{error.code().name}: {error.details()}"
-        raw = response.status.data or "{}"
-        try:
-            status = json.loads(raw)
-        except (TypeError, ValueError):
-            return False, f"返回的 status 不是 JSON：{raw!r}"
-        if status.get("status") == "done":
-            return True, "done"
-        return False, str(status.get("error") or status)
+        reply = _mcp_call(self._move_endpoint, "move",
+                          {"command": {"forward_m": float(meters)}}, timeout_s)
+        return _move_status(reply)
 
 
 def open_chassis(skill, *, timeout_s: float = 10.0) -> ChassisClient | None:

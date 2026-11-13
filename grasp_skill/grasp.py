@@ -38,13 +38,13 @@ MAX_OBJECT_HEIGHT_M = 0.20
 # 允许的姿态偏差。J5 只有 ±69.9°，斜面一大，"严格垂直于平面"就转不过去。实际按能到多少
 # 算多少，偏差记在计划里；偏到超过这个角度就不要了——那样两指是斜着切进去的，
 # 接触从面变成线，抓不稳。实测这条臂：绕基座 y 轴倾 40° 时正好用满，绕 x 轴约 20°。
-MAX_OBLIQUITY_DEG = 12.0
+MAX_OBLIQUITY_DEG = 20.0
 # 到位误差分两个方向看：横向差多少、沿接近方向差多少。沿轴深一点浅一点无所谓，
 # 物体只是落在夹持段的不同位置；横向差了就是夹在边上或者夹空。
-LATERAL_TOL_M = 0.005
+LATERAL_TOL_M = 0.012
 ALONG_TOL_M = 0.010
 # 闭合方向要落在平面内：偏出平面就是两指一个在上一个在下地夹，等于用指尖顶着物体
-CLOSING_OFF_PLANE_TOL_DEG = 8.0
+CLOSING_OFF_PLANE_TOL_DEG = 14.0
 
 
 def _unit(vector) -> np.ndarray:

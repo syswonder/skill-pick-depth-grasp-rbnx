@@ -129,24 +129,39 @@ class VisionClient:
         self.timeout_s = float(timeout_s)
         self._lock = threading.Lock()
         self._channel = None
-        self._stub = None
+        self._stubs: dict = {}
 
     # ---------- 连接 ----------
 
-    def _stub_or_raise(self):
-        """惰性建通道与桩（activate 时只解析端点，第一次调用才连）。"""
+    def _stub_or_raise(self, service: str = "locate"):
+        """惰性建通道与桩（activate 时只解析端点，第一次调用才连）。
+
+        `service` 选桩：locate / capture / locate_batch（同一个 gRPC 通道上的三个服务）。
+        """
         with self._lock:
-            if self._stub is not None:
-                return self._stub
+            stub = self._stubs.get(service)
+            if stub is not None:
+                return stub
             import grpc
             import robonix_contracts_pb2_grpc as contracts_grpc
 
-            channel = grpc.insecure_channel(
-                self.endpoint, options=[("grpc.enable_http_proxy", 0)])
-            self._channel = channel
-            self._stub = (
-                contracts_grpc.RobonixServicePerceptionGraspGeometryLocateStub(channel))
-            return self._stub
+            if self._channel is None:
+                self._channel = grpc.insecure_channel(
+                    self.endpoint, options=[("grpc.enable_http_proxy", 0)])
+            classes = {
+                "locate": "RobonixServicePerceptionGraspGeometryLocateStub",
+                "capture": "RobonixServicePerceptionGraspGeometryCaptureStub",
+                "locate_batch": "RobonixServicePerceptionGraspGeometryLocateBatchStub",
+            }
+            try:
+                stub_class = getattr(contracts_grpc, classes[service])
+            except AttributeError as error:        # 技能包的桩没重新 codegen
+                raise VisionError(
+                    f"技能端的桩里没有 {classes[service]}：先跑一次包的 build（rbnx codegen）",
+                    kind="server") from error
+            stub = stub_class(self._channel)
+            self._stubs[service] = stub
+            return stub
 
     def close(self) -> None:
         with self._lock:
@@ -156,7 +171,7 @@ class VisionClient:
                 except Exception:                  # noqa: BLE001
                     pass
             self._channel = None
-            self._stub = None
+            self._stubs = {}
 
     # ---------- 一次调用 ----------
 
@@ -237,6 +252,102 @@ class VisionClient:
             raise VisionError(
                 f"视觉服务返回的结果缺字段 {missing}（服务契约漂了？）", kind="server")
         return payload
+
+    # ---------- 批量：capture 钉帧 + locate_batch 一次问多图 ----------
+
+    def capture(self, label: str = "") -> str:
+        """把"此刻最新的那一帧"钉在服务内存里，回 snapshot_id（批量测量用）。
+
+        只是钉帧，不做检测也不花 VLM token；帧留在服务端（最多 16 帧，FIFO）。
+        失败抛 VisionError（kind 语义同 locate）。
+        """
+        import grpc
+        import grasp_geometry_pb2 as geometry_pb
+
+        request = geometry_pb.Capture_Request(label=str(label or ""))
+        try:
+            stub = self._stub_or_raise(service="capture")
+            response = stub.Capture(request, timeout=self.timeout_s)
+        except VisionError:
+            raise
+        except grpc.RpcError as error:
+            raise VisionError(
+                f"钉帧失败（{self.endpoint}）：{_grpc_detail(error)}", kind="transport") from error
+        except Exception as error:                 # noqa: BLE001
+            raise VisionError(
+                f"钉帧失败（{self.endpoint}）：{type(error).__name__}: {error}",
+                kind="transport") from error
+        if not response.success:
+            raise VisionError(
+                f"钉帧失败：{str(response.message or '').strip() or '服务没给原因'}",
+                kind="server")
+        snapshot_id = str(response.snapshot_id or "").strip()
+        if not snapshot_id:
+            raise VisionError("钉帧失败：服务没给 snapshot_id", kind="server")
+        return snapshot_id
+
+    def locate_batch(self, target: str = "", snapshot_ids=None, max_images: int = 0) -> dict:
+        """多帧一次问 VLM"哪张最清楚"，再量被选中的那一帧；返回相机系几何量 dict。
+
+        `snapshot_ids` 顺序即优先级；`max_images <= 0` 用服务默认（6，硬上限 8）。
+        失败抛 VisionError：`kind="measurement"` 表示这批帧都没看清（换位姿有意义），
+        其余同 locate。
+        """
+        import grpc
+        import grasp_geometry_pb2 as geometry_pb
+
+        ids = [str(v) for v in (snapshot_ids or [])]
+        if not ids:
+            raise VisionError("locate_batch 至少要一个 snapshot_id", kind="request")
+        request = geometry_pb.LocateBatch_Request(
+            target=str(target or "").strip(),
+            snapshot_ids=json.dumps(ids),
+            max_images=int(max_images or 0),
+        )
+        try:
+            stub = self._stub_or_raise(service="locate_batch")
+            response = stub.LocateBatch(request, timeout=self.timeout_s)
+        except VisionError:
+            raise
+        except grpc.RpcError as error:
+            raise VisionError(
+                f"批量测量失败（{self.endpoint}）：{_grpc_detail(error)}",
+                kind="transport") from error
+        except Exception as error:                 # noqa: BLE001
+            raise VisionError(
+                f"批量测量失败（{self.endpoint}）：{type(error).__name__}: {error}",
+                kind="transport") from error
+
+        try:
+            payload = json.loads(response.result_json or "{}")
+        except (TypeError, ValueError):
+            payload = {}
+        if not isinstance(payload, dict):
+            payload = {}
+        if not response.success:
+            message = str(response.message or "").strip() or "这批观察位都没有看清目标"
+            raise VisionError(f"这一批没量出来：{message}", kind="measurement")
+        missing = [key for key in REQUIRED_RESULT_KEYS if key not in payload]
+        if missing:
+            raise VisionError(
+                f"批量结果缺字段 {missing}（服务契约漂了？）", kind="server")
+        payload["_batch"] = {
+            "best_index": int(getattr(response, "best_index", -1)),
+            "snapshot_id": str(getattr(response, "snapshot_id", "") or ""),
+            "tried": len(ids),
+        }
+        return payload
+
+
+def _grpc_detail(error) -> str:
+    code = ""
+    details = ""
+    try:
+        code = str(error.code().name)
+        details = str(error.details() or "")
+    except Exception:                              # noqa: BLE001
+        details = str(error)
+    return f"{code or type(error).__name__} {details}".strip()
 
 
 def open_client(skill, config) -> VisionClient:

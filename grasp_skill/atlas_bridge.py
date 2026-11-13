@@ -109,6 +109,12 @@ class Config:
     # 键与默认值在 grasp_skill/observe_scan.py 的 SCAN_DEFAULTS 里。这里原样收着、
     # **不合并默认值**——合并留给规划那一步（observe_scan.merged_config）。
     observe_scan: dict = field(default_factory=dict)
+    # 几何预筛：换观察位之前先用 FK 算一眼这个视角能不能看到工作区（grasp_skill/look_gate.py）。
+    # 默认值在那边合并，这里原样收着；不配 = 用默认（开着，只做"看不到就跳过 + 去重"）。
+    look_gate: dict = field(default_factory=dict)
+    # 批量观察：把候选观察位一排拍完（只钉帧），最后**一次请求**带 N 张图问大模型。
+    # 键：enabled（默认开）、max_images（默认 6，服务端上限 8）。关掉/失败自动退回一眼一调。
+    look_batch: dict = field(default_factory=dict)
 
     # ── 视觉服务（service/perception/grasp_geometry/locate）──
     # 多实例部署时用它去歧义（atlas 上同类服务不止一个）；空 = 要求恰好一个。
@@ -153,6 +159,14 @@ class Config:
         if not isinstance(observe_scan, dict):
             log.warning("observe_scan 不是字典，按空处理（用默认：开启、最多 4 个观察位）")
             observe_scan = {}
+        look_gate = cfg.get("look_gate") or {}
+        if not isinstance(look_gate, dict):
+            log.warning("look_gate 不是字典，按空处理（用默认：开启几何预筛）")
+            look_gate = {}
+        look_batch = cfg.get("look_batch") or {}
+        if not isinstance(look_batch, dict):
+            log.warning("look_batch 不是字典，按空处理（用默认：开启批量观察）")
+            look_batch = {}
         backoff = cfg.get("backoff") or {}
         if not isinstance(backoff, dict):
             log.warning("backoff 不是字典，按空处理（用默认：开启、最多 1 次）")
@@ -174,6 +188,8 @@ class Config:
             calib=calib,
             out_dir=text("out_dir"),
             observe_scan=observe_scan,
+            look_gate=look_gate,
+            look_batch=look_batch,
             vision_provider_id=text("vision_provider_id"),
             vision_timeout_s=vision_timeout_s,
             object_size_mm={k: float(v) for k, v in size.items()},
@@ -303,6 +319,8 @@ def on_activate():
                 scene=_state.facts,
                 vision=vision,
                 observe_scan_config=config.observe_scan,
+                look_gate_config=config.look_gate,
+                look_batch_config=config.look_batch,
                 # out_dir 空 = 不落盘（默认）。落也只落结果 JSON，不落原始帧——
                 # 帧在视觉服务那边的请求留档里。
                 out_dir=(Path(config.out_dir) if config.out_dir else None))

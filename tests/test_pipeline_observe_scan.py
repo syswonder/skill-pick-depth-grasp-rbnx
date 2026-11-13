@@ -160,7 +160,10 @@ def make_rig(config=None, calib=None, scene=None):
     pipe = pipeline.Pipeline(client=client, calib=calib, servo=servo, scene=scene,
                              out_dir=None,             # 不落盘：测试不碰文件
                              vision=None,              # 这一组只替换 _look，不碰真视觉服务
-                             observe_scan_config=config)
+                             observe_scan_config=config,
+                             # 几何预筛单独测（tests/test_look_gate.py）：
+                             # 这一组断言的是「规划器给几个就走几个」的老行为。
+                             look_gate_config={"enabled": False})
     return SimpleNamespace(calib=calib, client=client, scene=scene, pipeline=pipe)
 
 
