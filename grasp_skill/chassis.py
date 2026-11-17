@@ -189,6 +189,17 @@ class ChassisClient:
         # 契约漂了也要把原文带出来，否则日志只有一句 "失败"
         return False, f"posture 返回体异常：{json.dumps(reply, ensure_ascii=False)[:300]}"
 
+    def get_posture(self, timeout_s: float = 8.0) -> str:
+        """当前姿态名（idle/sitting/rl_control/…）；查不到回空串，不抛异常。"""
+        try:
+            reply = _mcp_call(self._posture_endpoint, "get_posture", {}, timeout_s)
+        except Exception as error:              # noqa: BLE001
+            log.warning("get_posture 失败：%s", error)
+            return ""
+        if isinstance(reply, dict):
+            return str(reply.get("posture") or "")
+        return ""
+
     # ---------- move ----------
 
     def move_forward(self, meters: float,

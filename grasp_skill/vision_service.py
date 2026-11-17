@@ -153,6 +153,11 @@ class VisionClient:
             stub = self._stubs.get(service)
             if stub is not None:
                 return stub
+            # 兼容旧写法（也方便测试塞桩）：`client._stub = stub` 只针对 locate。
+            legacy = getattr(self, "_stub", None)
+            if legacy is not None and service == "locate":
+                self._stubs[service] = legacy
+                return legacy
             import grpc
             import robonix_contracts_pb2_grpc as contracts_grpc
 
