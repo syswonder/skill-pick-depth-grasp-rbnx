@@ -11,6 +11,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+import unittest
 
 PKG_DIR = Path(__file__).resolve().parents[1]
 GRASP_DIR = PKG_DIR / "grasp_skill"
@@ -125,7 +126,7 @@ def make_rig(anchors=(), vision=None, batch_config=None, look_results=None):
         out_dir=None, vision=vision,
         observe_scan_config={"anchors_deg": [list(v) for v in anchors]},
         look_gate_config={"enabled": False},
-        look_batch_config=batch_config if batch_config is not None else {"enabled": True})
+        look_batch_config=batch_config if batch_config is not None else {"enabled": True, "order_by_height": False})
     rig = SimpleNamespace(calib=calib, client=client, pipeline=pipe, vision=vision)
     # 批量失败后的回退路径要用 _look：给它一个"看准了"的假结果，并记下 label。
     rig.look_labels = []
@@ -376,7 +377,7 @@ def test_reaim_tries_opposite_direction_then_falls_back(monkeypatch):
 
 def test_reaim_disabled_goes_straight_to_fallback(monkeypatch):
     rig = make_rig(anchors=[[10.0, 40.0, 0.0, 0.0, 0.0, 0.0]],
-                   batch_config={"enabled": True, "reaim_enabled": False},
+                   batch_config={"enabled": True, "reaim_enabled": False, "order_by_height": False},
                    look_results=[_look_ok()])
     monkeypatch.setattr(pipeline, "observe_scan", StubScan())
     _pretend_nominal(rig)
@@ -411,3 +412,50 @@ def test_reaim_uses_geometry_suggestion_when_gate_available(monkeypatch):
     assert rig.client.moves[-1][1] == rig.calib.observe_joints[1] - 12.0
     assert look["batch"]["reaim_delta_deg"] == -12.0
     assert result["stages"]["look_reaim_plan"]["gate_suggestion"]["delta_j2_deg"] == -12.0
+
+
+class _HeightCalib:
+    """camera() 只返回一个 4x4，z 由 joints[0] 查表——够验证排序了。"""
+
+    def __init__(self, table):
+        self.table = table
+
+    def camera(self, joints):
+        import numpy as _np
+        T = _np.eye(4)
+        T[2, 3] = self.table.get(int(round(float(joints[0]))))
+        return T
+
+
+class BatchOrderByHeightTest(unittest.TestCase):
+    """批量观察顺序：按相机高度从低到高（home 位最低，天然排第一）。"""
+
+    def test_sorts_low_to_high(self):
+        pipe = object.__new__(pipeline.Pipeline)
+        pipe.calib = _HeightCalib({1: 0.50, 0: 0.20, 2: 0.90})
+        pipe.look_batch_config = {"enabled": True, "order_by_height": True}
+        poses = [("标称位", [1, 0, 0, 0, 25, 0]), ("锚点 1", [0, 0, 0, 0, 25, 0]),
+                 ("锚点 2", [2, 0, 0, 0, 25, 0])]
+        ordered = pipeline.Pipeline._sort_poses_by_height(pipe, poses)
+        self.assertEqual([name for name, _ in ordered], ["锚点 1", "标称位", "锚点 2"])
+
+    def test_unknown_height_keeps_original_order(self):
+        class _Partial(_HeightCalib):
+            def camera(self, joints):
+                if int(round(float(joints[0]))) == 1:
+                    raise RuntimeError("fk boom")
+                return super().camera(joints)
+        pipe = object.__new__(pipeline.Pipeline)
+        pipe.calib = _Partial({0: 0.50})
+        pipe.look_batch_config = {"enabled": True, "order_by_height": True}
+        poses = [("标称位", [1, 0, 0, 0, 25, 0]), ("锚点 1", [0, 0, 0, 0, 25, 0])]
+        ordered = pipeline.Pipeline._sort_poses_by_height(pipe, poses)
+        self.assertEqual([name for name, _ in ordered], ["标称位", "锚点 1"])
+
+    def test_order_by_height_can_be_disabled(self):
+        pipe = object.__new__(pipeline.Pipeline)
+        pipe.calib = _HeightCalib({0: 0.90, 1: 0.20})
+        pipe.look_batch_config = {"enabled": True, "order_by_height": False}
+        poses = [("标称位", [0, 0, 0, 0, 25, 0]), ("锚点 1", [1, 0, 0, 0, 25, 0])]
+        ordered = pipeline.Pipeline._sort_poses_by_height(pipe, poses)
+        self.assertEqual([name for name, _ in ordered], ["标称位", "锚点 1"])

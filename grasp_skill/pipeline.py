@@ -501,7 +501,46 @@ class Pipeline:
                 continue
             seen.append(joints)
             poses.append(("锚点 %d" % order, joints))
-        return poses
+        return self._sort_poses_by_height(poses)
+
+    def _camera_height_m(self, joints_deg):
+        """该位姿下腕上相机在基座系里的高度（z）。算不出来返回 None。"""
+        try:
+            camera = self.calib.camera([float(v) for v in joints_deg])
+            z = float(np.asarray(camera, dtype=float)[2, 3])
+            return z if np.isfinite(z) else None
+        except Exception:                            # noqa: BLE001 —— 排序失手不该拖垮观察
+            return None
+
+    def _sort_poses_by_height(self, poses: list) -> list:
+        """按相机高度从低到高排（现场要求：先看最低的 home 位，再依次往上）。
+
+        为什么按**相机高度**而不是关节角：这四个姿势都是俯视拍桌面，机身趴着时
+        相机的 z 直接决定"能看见多远的桌沿/多低的物体",由低到高扫一遍遮挡最少。
+        高度算不出来的位姿排在最后（保持原有相对顺序），不影响其它位的次序。
+        """
+        if len(poses) <= 1:
+            return poses
+        try:
+            enabled = bool(self.look_batch_config.get("order_by_height", True))
+        except Exception:                            # noqa: BLE001
+            enabled = True
+        if not enabled:
+            return poses
+        heights = []
+        for index, (name, joints) in enumerate(poses):
+            heights.append((self._camera_height_m(joints), index))
+        if any(z is None for z, _ in heights):
+            # 有一个算不出来就整套保持原序：只把"算不出来的那个"挪到末尾会让顺序
+            # 变得既有高度因素又有失败因素，人看日志时反而难判断（标定缺失时尤其如此）。
+            log.warning("批量观察：有 %d 个位姿算不出相机高度，跳过按高度排序",
+                        sum(1 for z, _ in heights if z is None))
+            return poses
+        ordered = sorted(heights, key=lambda item: (item[0], item[1]))
+        log.info("批量观察顺序（相机高度从低到高）：%s",
+                 " → ".join("%s(%.3f m)" % (poses[i][0], z) if z is not None else poses[i][0]
+                            for z, i in ordered))
+        return [poses[i] for _, i in ordered]
 
     def _observe_batch(self, result: dict):
         """拍完一排观察位，再**一次请求**把 N 张图发给大模型，让它挑最清楚的那张。
@@ -809,6 +848,10 @@ class Pipeline:
                 notes.append("anchors_deg 第 %d 组跟前面的锚点几乎是同一个位姿，跳过" % order)
                 continue
             anchor_list.append(("锚点 %d" % order, joints))
+
+        # 逐眼回退也按同一口径排序（相机高度从低到高，home 位最低通常排第一），
+        # 免得批量失败后回退时的扫描顺序和批量那次不一致。
+        anchor_list = self._sort_poses_by_height(anchor_list)
 
         anchors = []
         attempts = []
