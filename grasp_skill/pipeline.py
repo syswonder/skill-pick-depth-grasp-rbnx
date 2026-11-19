@@ -10,6 +10,7 @@
 # **本文件不订阅任何图像话题**：帧在服务那边取，技能端没有相机依赖。
 import json
 import logging
+import os
 import time
 from pathlib import Path
 
@@ -228,7 +229,16 @@ class Pipeline:
                   "problems": [],
                   "stages": {"photo": {"joints_deg": joints,
                                        "look_joints_deg": joints}}}
-        look = self._look("photo")
+        dry_look = self._dry_run_look()
+        if dry_look is not None:
+            # 演练模式：桌上本来就没有东西，"看一眼"必然失败。这里直接交一份虚拟测量，
+            # 让 pilot 能一路走到 pick，把整条动作链演示完整。
+            look = dry_look
+            result["dry_run"] = True
+            log.warning("dry-run 演练：observe 跳过找物体，直接回虚拟测量 top=%s",
+                        [round(float(v), 4) for v in look["top_point"]])
+        else:
+            look = self._look("photo")
         result["stages"]["look_photo"] = look.get("report")
         if not look["ok"]:
             result["problems"].append("在拍照位没看准：" + look["why"])
@@ -338,6 +348,60 @@ class Pipeline:
                     "retryable": retryable_measurement_failure(error)}
 
         return self._observation_from_measured(measured, camera_base, label)
+
+    # ------------------------------------------------------------ 演练模式
+    def _dry_run_look(self):
+        """演练模式：没物体也造一条"量到了"的观察结论。关着时返回 None。
+
+        开关走部署环境变量（`start.sh` 会把清单 `env:` 里的一切 export 给 provider）：
+          ROBONIX_GRASP_DRY_RUN          空/0 = 关；1 = 用默认点；"x,y,z" = 指定基座系顶面点
+          ROBONIX_GRASP_DRY_RUN_SURFACE  承托面 z（米，缺省 = 顶面 z − 物体高）
+          ROBONIX_GRASP_DRY_RUN_SIZE     物体尺寸 mm（"长,宽,高"，缺省 40,40,30）
+        顶面点缺省 [0.42, 0.0, 承托面 + 0.03]，即"正前方 42 cm、桌面上一块 40×40×30 的方块"。
+        """
+        raw = (os.environ.get("ROBONIX_GRASP_DRY_RUN") or "").strip()
+        if raw in ("", "0", "false", "False", "off"):
+            return None
+
+        def _floats(text, count, default):
+            try:
+                values = [float(part) for part in str(text).replace(";", ",").split(",")]
+            except (TypeError, ValueError):
+                return list(default)
+            return values if len(values) == count else list(default)
+
+        size = _floats(os.environ.get("ROBONIX_GRASP_DRY_RUN_SIZE"), 3, (40.0, 40.0, 30.0))
+        height_m = max(0.005, size[2] / 1000.0)
+        surface_given = _floats(os.environ.get("ROBONIX_GRASP_DRY_RUN_SURFACE"), 1, (None,))
+        if raw in ("1", "true", "True", "on"):
+            point = None
+        else:
+            point = _floats(raw, 3, (0.42, 0.0, 0.0))
+        if surface_given[0] is None:
+            surface_z = (point[2] - height_m) if point else -0.0657
+        else:
+            surface_z = float(surface_given[0])
+        if not point:
+            point = [0.42, 0.0, surface_z + height_m]
+        state = self.client.state()
+        try:
+            camera_base = self.calib.camera(state["joints_deg"])
+        except Exception:                                # noqa: BLE001 —— 只为记录一致性
+            camera_base = np.eye(4)
+        return {
+            "ok": True,
+            "obb": {"bbox": [0.0, 0.0, 0.0, 0.0], "center_px": (0.5, 0.5)},
+            "top_point": np.asarray([float(v) for v in point], dtype=float),
+            "plane": {"point": np.asarray([float(point[0]), float(point[1]), surface_z],
+                                          dtype=float),
+                      "normal": np.asarray([0.0, 0.0, 1.0])},
+            "long_axis": np.asarray([1.0, 0.0, 0.0]),
+            "closing": np.asarray([0.0, 1.0, 0.0]),
+            "footprint_width": max(0.005, size[1] / 1000.0),
+            "camera_base": camera_base,
+            "report": {"dry_run": True},
+            "request_id": "dry-run",
+        }
 
     def _observation_from_measured(self, measured: dict, camera_base, label: str) -> dict:
         """把服务量回来的**相机系**结果搬成基座系的一条观察结论。
@@ -570,9 +634,12 @@ class Pipeline:
 
         started = time.monotonic()
         shots = []
-        for name, joints in poses:
+        for index, (name, joints) in enumerate(poses):
             try:
                 self.servo(joints)
+                if index == 0:
+                    # 第一站就张爪：批量路径跳过了"先去标称位开爪"，指头挡镜头就白拍
+                    self.client.gripper(self._opening_m())
                 state = self.client.state()
                 snapshot = self.vision.capture(label=name)
             except vision_service.VisionError as error:
@@ -743,15 +810,48 @@ class Pipeline:
             支撑面按多高算、每个锚点走到没有/规划了哪些位姿/每个位姿成没成、赢的是哪个
             锚点的第几个。没扫的时候也把键摆齐（attempts/anchors 为空），读日志的人不用猜。
         """
+        # ---- 0. 演练模式（dry-run）：没有真物体也要看完整条动作链 ----
+        # 现场反复摆物体太麻烦时用：跳过"找物体"，直接在配置的基座系目标点上
+        # 假装量到了（承托面 + 顶面 + 长轴 + 闭合方向 + 宽度），后面 4~8 步
+        # （规划 / 悬停 / 下爪 / 合爪 / 抬起 / 回位）照常跑。**不会夹到任何东西**，
+        # 结果里带 dry_run=True，日志会写明"演练"。
+        dry_look = self._dry_run_look()
+        if dry_look is not None:
+            result["stages"]["photo"] = {"dry_run": True, "skipped": True}
+            result["stages"]["look_photo"] = {"dry_run": True}
+            result["dry_run"] = True
+            log.warning("dry-run 演练：跳过找物体，用虚拟目标点 top=%s surface_z=%.4f m 走完"
+                        "规划→悬停→下爪→合爪→抬起→回位（夹爪里不会有东西）",
+                        [round(float(v), 4) for v in dry_look["top_point"]],
+                        float(dry_look["plane"]["point"][2]))
+            return dry_look, None
+
         # ---- 1. 去拍照位：固定姿势；**张开夹爪**（手指挡在镜头前就没法拍了） ----
+        # 但批量观察开着时**不先去标称位**：那一站只是候选之一，先去就等于先白走一趟
+        # （实测 15:25 那轮：日志里先出现一个"非 home"的位姿再按高度顺序拍）。
+        # 批量模式在拍第一张（home 位，最低）时就位、顺手张爪；批量失败回退时再回标称位。
         photo_joints = self._photo_pose()
-        self.servo(photo_joints)
-        open_actual = self.client.gripper(self._opening_m())
-        result["stages"]["photo"] = {
-            "target_joints_deg": [round(float(v), 2) for v in photo_joints],
-            "actual_joints_deg": [round(float(v), 2)
-                                  for v in self.client.state()["joints_deg"]],
-            "opening_mm": round(open_actual * 1000, 1)}
+        batch_first = False
+        try:
+            batch_first = (bool(self._batch_config().get("enabled"))
+                           and len(self._batch_poses()) >= 2)
+        except Exception as error:                   # noqa: BLE001 —— 判不出来就按老路子走
+            log.warning("批量观察：预判是否启用失败（%s: %s），先回标称位",
+                        type(error).__name__, error)
+            batch_first = False
+        if batch_first:
+            result["stages"]["photo"] = {"target_joints_deg": [round(float(v), 2)
+                                                               for v in photo_joints],
+                                         "deferred_to_batch": True}
+            log.info("批量观察：先不单独回标称位，直接从最低的观察位开始拍")
+        else:
+            self.servo(photo_joints)
+            open_actual = self.client.gripper(self._opening_m())
+            result["stages"]["photo"] = {
+                "target_joints_deg": [round(float(v), 2) for v in photo_joints],
+                "actual_joints_deg": [round(float(v), 2)
+                                      for v in self.client.state()["joints_deg"]],
+                "opening_mm": round(open_actual * 1000, 1)}
 
         started = time.monotonic()
 
@@ -783,6 +883,15 @@ class Pipeline:
                        % (batch_info.get("tried"), batch_info.get("pose"))])
 
         # ---- 3. 拍照检测：物体在哪、承托面朝哪 ----
+        if batch_first:
+            # 批量没成（或者被跳过）——回标称位，这里才是"标称位先看一眼"的常规入口。
+            self.servo(photo_joints)
+            open_actual = self.client.gripper(self._opening_m())
+            result["stages"]["photo"] = {
+                "target_joints_deg": [round(float(v), 2) for v in photo_joints],
+                "actual_joints_deg": [round(float(v), 2)
+                                      for v in self.client.state()["joints_deg"]],
+                "opening_mm": round(open_actual * 1000, 1)}
         look = self._look("2-look-photo")
         result["stages"]["look_photo"] = look.get("report")
         snap_look_joints()
@@ -1703,15 +1812,24 @@ class Pipeline:
         # 下爪那一步的收敛判据（爪尖到目标 ≤1.5 mm）是精度指标，报出去，
         # 不拿来否决整轮：真偏到抓不着时，夹住那条本身就会是 False。
         grabbed = result["stages"]["lift"]["grabbed"]
-        result["ok"] = bool(grabbed)
-        if not result["ok"]:
-            result["problems"].append("这一轮没抓起来（下爪 %s / 夹住 %s）"
-                                      % (down["ok"], grabbed))
-        elif not down["ok"]:
+        if result.get("dry_run"):
+            # 演练模式：指间本来就没有东西，`grabbed` 必然 False——那不代表动作没做完。
+            # 这里如实标记，并让调用方（pilot/TUI）看到"演练完成"而不是"抓失败"，
+            # 免得它反复重试一个空桌子。
+            result["ok"] = True
             result["problems"].append(
-                "方块夹起来了，但下爪那一步没走到计划位（差 %.1f mm，判据 %.1f mm）"
-                "——这一轮动作不干净，结果仍算夹住。"
-                % ((down["error_m"] or 0.0) * 1000, descend_settled * 1000))
+                "演练模式（dry-run）：没有真物体，动作链已完整走完"
+                "（规划→悬停→下爪→合爪→抬起→回位）；「夹住 False」是预期结果。")
+        else:
+            result["ok"] = bool(grabbed)
+            if not result["ok"]:
+                result["problems"].append("这一轮没抓起来（下爪 %s / 夹住 %s）"
+                                          % (down["ok"], grabbed))
+            elif not down["ok"]:
+                result["problems"].append(
+                    "方块夹起来了，但下爪那一步没走到计划位（差 %.1f mm，判据 %.1f mm）"
+                    "——这一轮动作不干净，结果仍算夹住。"
+                    % ((down["error_m"] or 0.0) * 1000, descend_settled * 1000))
         self._write_run_artifacts(result)
         return result
 

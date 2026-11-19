@@ -250,7 +250,9 @@ def test_nominal_success_does_not_scan(monkeypatch):
     assert stage is None                          # 没扫：连扫描记录都不产生
     assert look_script.labels == ["2-look-photo"]
     assert rig.client.moves == [rig.calib.observe_joints]      # servo 只到过拍照位
-    assert stub.calls["merged_config"] == []      # 连配置都没去读
+    # 批量观察的"要不要先回标称位"预判会读一次 observe_scan 配置（只为判断候选位姿
+    # 数量）；除此之外不再读，也不规划任何扫描位。
+    assert len(stub.calls["merged_config"]) <= 1
     assert stub.calls["plan_views"] == []
     photo = result["stages"]["photo"]
     assert photo["target_joints_deg"] == [round(float(v), 2) for v in rig.calib.observe_joints]
@@ -279,7 +281,8 @@ def test_disabled_config_does_not_scan(monkeypatch):
     assert rig.client.moves == [rig.calib.observe_joints]      # 没去任何备用位
     assert stub.calls["plan_views"] == []
     # 配置原样交给规划器合并（pipeline 自己**不合并**默认值）
-    assert stub.calls["merged_config"] == [{"enabled": False}]
+    # 一次是批量预判（要不要先回标称位），一次是真正的扫描配置 —— 各读一次。
+    assert stub.calls["merged_config"] == [{"enabled": False}, {"enabled": False}]
 
 
 def test_non_retryable_failure_does_not_scan(monkeypatch):
