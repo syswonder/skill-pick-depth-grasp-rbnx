@@ -117,9 +117,14 @@ HOVER_CLOSING_TOL_DEG = 20.0
 # 那个管的是"两指别斜着切进去"（抓握质量，会变成线接触、夹不稳），悬停只是路过，
 # 歪一点不影响抓，而歪一点往往正好是"这个位置竖直够不着"的解药。
 HOVER_OBLIQUITY_DEG = 25.0
-HOVER_TOLERANCE_M = 0.005      # 悬停到位判据。比下爪那道（1.5 mm）宽：悬停只是路过，
-                               # 下爪的目标是按**实到**的爪尖算的，差几毫米不影响抓；按
-                               # 1.5 mm 要求它，实测要多走一整轮（4 s 移动 + 1 s 解算）。
+HOVER_TOLERANCE_M = 0.018      # 悬停到位判据（18 mm）。悬停只是路过，下爪那一步按
+                               # **实到**的关节角重新解 IK，偏几毫米会被吃掉。
+                               # 5 → 18 mm 的现场依据（2026-11-19 16:00 那次）：命令
+                               # [24.3,145.5,-144.4,-2.7,69.9,12.2]，实到
+                               # [24.5,146.3,-144.0,-2.7,69.5,12.2]——关节只差 1.3°，
+                               # 折算爪尖 12 mm，被 5 mm 闸判成「臂没跟指令走」整轮作废。
+                               # 1.3° 是位置伺服没有积分项时的静摩擦稳态偏差（J2 力臂
+                               # ~0.5 m → 1° ≈ 8.7 mm），多走几轮也收敛不下去。
 # 注：环带、有效深度占比那些**视觉参数**（RING_* / MIN_FILLED_FRACTION）不在这儿了——
 # 跟着算法进了视觉服务（service/perception/grasp_geometry）。本文件不该再有视觉的调参。
 DESCEND_ABORT_M = 0.015
@@ -145,6 +150,22 @@ LIFT_MAX_ANGLE_ERROR_DEG = 1.5
 # 又咬住，收不下去）。15 mm 落在"伺服地板（≤12）"与"真被顶住（21.5）"之间。
 # 注意它只是把闸门挪到地板之上，地板本身没动：要真降下来得减小力臂（方块挪近基座），
 # 或者降 frictionloss、提 J1~J3 的 kp。
+
+
+def _hover_failure_why(error_mm: float, tol_mm: float,
+                       commanded: list, actual: list) -> str:
+    """悬停失败时给出**分得清**的原因：关节跟到了、只是爪尖差几毫米 ≠ 示教模式。"""
+    joint_gap = 0.0
+    if commanded and actual and len(commanded) == len(actual):
+        joint_gap = max(abs(float(a) - float(b)) for a, b in zip(commanded, actual))
+    head = ("悬停没走到位：爪尖差 %.0f mm（判据 %.0f mm）。命令 %s，实到 %s。"
+            % (error_mm, tol_mm, commanded, actual))
+    if joint_gap <= 2.5:
+        return (head + " 关节其实跟到了（最大差 %.1f°），差的是位置伺服的静摩擦稳态偏差"
+                "——臂被挡住了、或者这个姿态在这一段负载下就是差这几毫米。"
+                "（不是示教模式/未使能：那两种会整条臂不动，差几十度。）" % joint_gap)
+    return (head + " 关节最大差 %.1f°——臂基本没跟指令走，多半是示教模式/未使能/急停/"
+            "关节被挡，先 arm/status 看 ctrl_mode/teach/err。" % joint_gap)
 
 
 class Pipeline:
@@ -1137,7 +1158,7 @@ class Pipeline:
         target_rotation = np.asarray(reach["solved"]["rotation"], dtype=float)
         walked = motion.move_tip(self.calib, self.servo, rough["grasp_tip"],
                                  target_rotation,
-                                 rounds=3, n_starts=8, tolerance_m=HOVER_TOLERANCE_M)
+                                 rounds=4, n_starts=8, tolerance_m=HOVER_TOLERANCE_M)
         actual_joints = list(self.client.state()["joints_deg"])
         if not walked.get("ok"):
             # 悬停没走到位时必须判失败：以前这里不看 move_tip 的 ok，臂一步没动也照样
@@ -1152,10 +1173,8 @@ class Pipeline:
                     "error_mm": error_mm,
                     "joints_deg": actual_joints,
                     "history": walked.get("history"),
-                    "why": ("悬停没走到位：误差 %.0f mm（判据 %.0f mm）。命令 %s，实到 %s——"
-                            "臂没跟指令走。多半是示教模式/未使能/急停/关节被挡，"
-                            "先在山海臂示教器上退回 CAN 模式再试。"
-                            % (error_mm, HOVER_TOLERANCE_M * 1000.0, commanded, actual))}
+                    "why": _hover_failure_why(
+                        error_mm, HOVER_TOLERANCE_M * 1000.0, commanded, actual)}
         actual_rotation = self.calib.flange(actual_joints)[:3, :3]
         # 记下**这一站站成的姿态**、它跟这一站目标姿态差多少度（伺服残差），以及每一刀
         # 的完整过程。下爪那一步用的是**另一套**目标姿态（规划解出来的那套），两者差多少
@@ -1490,17 +1509,20 @@ class Pipeline:
         else:
             held_width_mm = 2.0 * float(min(target["half_size"][0],
                                             target["half_size"][1])) * 1000.0
+        # 开口比"测得的物体宽度"宽出一截时，**不立刻判死**：这个宽度是视觉估的
+        # （检测框四角打到承托面上量闭合方向跨度，圆物/斜放物会偏小），实测出现过
+        # 真夹住了却被判成"宽出 6.6 mm 没夹到"整轮作废（2026-11-19 16:46 那轮：
+        # 命令 44/42.5/42 mm，指头停在 51.1 mm，胡萝卜测得 44.5 mm）。
+        # 改成先做**挤压验证**：继续按 CLOSE_SQUEEZE_N 往里压，指间要是空的，指头
+        # 会跟着命令继续往里走；真夹着东西就会顶住不动。走完再看落点决定。
+        suspect_gap_mm = None
         if contact is not None and contact["actual_mm"] - held_width_mm > CLOSE_CONTACT_MAX_GAP_MM:
+            suspect_gap_mm = contact["actual_mm"] - held_width_mm
             result["problems"].append(
-                "夹爪在 %.1f mm 就被顶住了，而物体只有 %.0f mm 宽（宽出 %.1f mm）——没夹到物体上。"
-                "多半是指头骑到了方块边上（下爪位置没对准），或者承托面/别的东西挡住了指头。"
-                "这一轮到此为止，不抬空手。"
-                % (contact["actual_mm"], held_width_mm, contact["actual_mm"] - held_width_mm))
-            result["stages"]["close"] = {"steps": steps, "contact": contact,
-                                         "final_opening_mm": contact["actual_mm"],
-                                         "contact_wider_than_object_mm":
-                                             contact["actual_mm"] - held_width_mm}
-            return result
+                "夹爪在 %.1f mm 就被顶住了，比测得物体宽度 %.0f mm 宽出 %.1f mm——"
+                "可能是没夹到（指头骑在边上），也可能是宽度估小了（圆物/斜放常见）。"
+                "先挤压验证：指头若还能往里走就是空夹，顶住不动就是真夹住了。"
+                % (contact["actual_mm"], held_width_mm, suspect_gap_mm))
         # 顶住之后加压捏住：命令 = **当前实际开口 − 干涉量**，反复压到指头真落在物体上。
         #
         # 为什么盯"实际"而不是把命令往下数：接触可能是在离物体还有几毫米的地方顶住的
@@ -1528,6 +1550,27 @@ class Pipeline:
             settled_mm = self.client.gripper_settle(steps[-1]["commanded_mm"] / 1000.0)
             steps.append({"commanded_mm": steps[-1]["commanded_mm"],
                           "actual_mm": settled_mm * 1000, "settled": True})
+        # 挤压验证（只在上面的"宽出一截"分支才需要）：真夹住 → 指头不会再往里走；
+        # 空夹 → 指头会跟着挤压命令继续闭合。判据取 2 mm（指头每步 0.5 mm，2 mm 已是
+        # 连走四步还不停，纯伺服滞后不会这样）。
+        if suspect_gap_mm is not None and contact is not None:
+            dropped_mm = contact["actual_mm"] - steps[-1]["actual_mm"]
+            if dropped_mm > 2.0:
+                result["problems"].append(
+                    "挤压验证：指头又往里走了 %.1f mm（%.1f → %.1f mm）——指间是空的，"
+                    "这一轮没夹到物体，不抬空手。"
+                    % (dropped_mm, contact["actual_mm"], steps[-1]["actual_mm"]))
+                result["stages"]["close"] = {
+                    "steps": steps, "contact": contact,
+                    "final_opening_mm": steps[-1]["actual_mm"],
+                    "contact_wider_than_object_mm": suspect_gap_mm,
+                    "squeeze_dropped_mm": dropped_mm,
+                    "empty": True}
+                return result
+            result["problems"].append(
+                "挤压验证：指头没有再往里走（只差 %.1f mm），判定真夹住了，继续抬起。"
+                % dropped_mm)
+
         # 捏力按最后一次"实际 − 命令"估（kp × 干涉量，两指合计；顶住时位置伺服的力就是它）。
         # 实测 0.34 N 抬不起方块、1.68 N 抬得起——这个数直接决定拿不拿得住，
         # 落进结果里，下次"抬起来半路掉了"不用再回放。
