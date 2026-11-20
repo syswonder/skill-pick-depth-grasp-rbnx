@@ -176,7 +176,8 @@ class Pipeline:
                  vision=None, observe_scan_config: dict | None = None,
                  look_gate_config: dict | None = None,
                  look_batch_config: dict | None = None,
-                 home_joints_deg=None):
+                 home_joints_deg=None,
+                 reuse_look_config: dict | None = None):
         self.client = client
         self.calib = calib
         # 视觉客户端（grasp_skill.vision_service.VisionClient）。"看"那一步（取帧、
@@ -193,6 +194,11 @@ class Pipeline:
         # 最后**一张请求**带 N 张图问大模型"哪张最清楚"，再按被选中那帧的相机位姿换算。
         # 关掉/服务端不支持/拍失败时自动退回「一眼一调」的老路径（见 _observe_batch）。
         self.look_batch_config = dict(look_batch_config or {})
+        # 「observe 刚量过、pick 就别再找一遍」：pilot 有时会先单独调 observe 再调 pick，
+        # 两步都把"走到观察位 + 拍一张 + 问 VLM"走一遍，白花 20–40 s。这里把 observe 的
+        # 测量缓存下来，pick 在同样的目标、臂没挪窝、且没过期时直接复用。
+        self.reuse_look_config = dict(reuse_look_config or {})
+        self._look_cache: dict | None = None
         # 抓完回位到哪个姿态：必须和底盘 arm-home guard、piper_ctl.home 用同一个
         # 目标（清单 `home_joints_deg`）。默认全零；坏值退回全零并告警。
         self.home_joints_deg = [0.0] * 6
@@ -255,6 +261,9 @@ class Pipeline:
         if not look["ok"]:
             result["problems"].append("在拍照位没看准：" + look["why"])
             return result
+        # 缓存这一份测量：紧接着的 pick 若目标和臂位都没变，直接用它（见 _take_cached_look）。
+        self._look_cache = {"look": look, "mono": time.monotonic(),
+                            "joints": list(joints), "target": self._target_name()}
         result["measurement"] = {
             "top_point_m": np.round(np.asarray(look["top_point"], dtype=float), 4).tolist(),
             "support": {
@@ -362,6 +371,57 @@ class Pipeline:
         return self._observation_from_measured(measured, camera_base, label)
 
     # ------------------------------------------------------------ 演练模式
+    def _reuse_config(self) -> dict:
+        cfg = self.reuse_look_config
+        try:
+            max_age = float(cfg.get("max_age_s", 45.0))
+        except (TypeError, ValueError):
+            max_age = 45.0
+        try:
+            max_delta = float(cfg.get("max_joint_delta_deg", 4.0))
+        except (TypeError, ValueError):
+            max_delta = 4.0
+        return {"enabled": bool(cfg.get("enabled", True)),
+                "max_age_s": max(0.0, max_age),
+                "max_joint_delta_deg": max(0.0, max_delta)}
+
+    def _take_cached_look(self):
+        """把上一次 observe 的测量交给这次的 pick（用掉就清空）。
+
+        复用条件（任一不满足就返回 None，照常重新找）：
+          - 缓存还在、且是**同一个目标**（`scene["target"]["name"]` 相同）；
+          - 没过期（`reuse_look.enabled` / `max_age_s`）；
+          - 臂没挪窝（当前关节角与 observe 那一帧比，最大差 ≤ `max_joint_delta_deg`）。
+        臂挪了就不复用了：测量点是在那一帧的相机位姿下换算到基座系的。
+        """
+        cache = self._look_cache
+        if not cache:
+            return None
+        cfg = self._reuse_config()
+        if not cfg["enabled"]:
+            return None
+        if str(cache.get("target") or "") != str(self._target_name() or ""):
+            log.info("不复用观察结果：目标变了（%r → %r）",
+                     cache.get("target"), self._target_name())
+            return None
+        age = time.monotonic() - float(cache.get("mono") or 0.0)
+        if age > cfg["max_age_s"]:
+            log.info("不复用观察结果：已经过了 %.0f s（上限 %.0f s）", age, cfg["max_age_s"])
+            return None
+        try:
+            now = [float(v) for v in self.client.state()["joints_deg"]]
+        except Exception:                            # noqa: BLE001 —— 拿不到就不复用
+            return None
+        joints = cache.get("joints") or []
+        if len(now) >= 6 and len(joints) >= 6:
+            delta = max(abs(a - float(b)) for a, b in zip(now[:6], joints[:6]))
+            if delta > cfg["max_joint_delta_deg"]:
+                log.info("不复用观察结果：臂已挪动 %.1f°（上限 %.1f°）",
+                         delta, cfg["max_joint_delta_deg"])
+                return None
+        self._look_cache = None
+        return cache["look"], age, joints
+
     def _dry_run_look(self):
         """演练模式：没物体也造一条"量到了"的观察结论。关着时返回 None。
 
@@ -837,6 +897,20 @@ class Pipeline:
                         [round(float(v), 4) for v in dry_look["top_point"]],
                         float(dry_look["plane"]["point"][2]))
             return dry_look, None
+
+        # ---- 0.5 复用 observe 刚量过的结果（省掉再走一趟 + 再问一次 VLM） ----
+        cached = self._take_cached_look()
+        if cached is not None:
+            cached_look, age_s, cached_joints = cached
+            result["stages"]["photo"] = {
+                "reused_look": True,
+                "age_s": round(float(age_s), 1),
+                "look_joints_deg": [round(float(v), 2) for v in cached_joints],
+            }
+            result["stages"]["look_photo"] = cached_look.get("report")
+            log.info("复用 %.1f s 前 observe 的测量（目标「%s」没变、臂没挪窝），"
+                     "跳过找物体", age_s, self._target_name())
+            return cached_look, None
 
         # ---- 1. 去拍照位：固定姿势；**张开夹爪**（手指挡在镜头前就没法拍了） ----
         # 但批量观察开着时**不先去标称位**：那一站只是候选之一，先去就等于先白走一趟

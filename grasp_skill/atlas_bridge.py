@@ -134,6 +134,10 @@ class Config:
     # 还会再补一次 arm/home。空 = 全零。
     home_joints_deg: list | None = None
 
+    # 「observe 刚量过就别在 pick 里再找一遍」的复用窗口：enabled / max_age_s /
+    # max_joint_delta_deg。臂挪过窝或目标变了就不复用（见 pipeline._take_cached_look）。
+    reuse_look: dict = field(default_factory=dict)
+
     # ── put_down 的落点 ──
     # 6 个关节角（度）。没配就在当前位张开夹爪（不动臂）。
     put_down_joints_deg: list | None = None
@@ -327,6 +331,7 @@ def on_activate():
                 look_gate_config=config.look_gate,
                 look_batch_config=config.look_batch,
                 home_joints_deg=config.home_joints_deg,
+                reuse_look_config=config.reuse_look,
                 # out_dir 空 = 不落盘（默认）。落也只落结果 JSON，不落原始帧——
                 # 帧在视觉服务那边的请求留档里。
                 out_dir=(Path(config.out_dir) if config.out_dir else None))
