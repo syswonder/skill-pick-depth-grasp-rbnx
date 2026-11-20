@@ -199,6 +199,10 @@ class Pipeline:
         # 测量缓存下来，pick 在同样的目标、臂没挪窝、且没过期时直接复用。
         self.reuse_look_config = dict(reuse_look_config or {})
         self._look_cache: dict | None = None
+        # 退避重试时的"少拍几张"：记住上一轮在哪个观察位看准过，第 2 轮起只拍它 + 一个候选。
+        # VLM 一次请求的耗时几乎随张数线性涨（实测 4 张 45–58 s），少一半就省 20–30 s。
+        self._attempt_no = 0
+        self._last_batch_pick: dict | None = None
         # 抓完回位到哪个姿态：必须和底盘 arm-home guard、piper_ctl.home 用同一个
         # 目标（清单 `home_joints_deg`）。默认全零；坏值退回全零并告警。
         self.home_joints_deg = [0.0] * 6
@@ -701,6 +705,13 @@ class Pipeline:
             log.warning("批量观察：取候选位姿出错（%s: %s），回退一眼一调",
                         type(error).__name__, error)
             return None, None
+        fav = self._last_batch_pick
+        if self._attempt_no > 1 and fav and fav.get("name"):
+            first = [p for p in poses if p[0] == fav["name"]][:1]
+            rest = [p for p in poses if p[0] != fav["name"]][:1]
+            poses = first + rest
+            log.info("批量观察（第 %d 轮）：上一轮在「%s」看准过，这轮只拍 %d 张",
+                     self._attempt_no, fav["name"], len(poses))
         if len(poses) < 2:
             return None, None        # 只有标称位一个时批量省不了 token，也没意义
 
@@ -730,7 +741,7 @@ class Pipeline:
             measured = self.vision.locate_batch(
                 target=self._target_name(),
                 snapshot_ids=[s["snapshot_id"] for s in shots],
-                max_images=cfg["max_images"])
+                max_images=min(cfg["max_images"], len(shots)))
         except vision_service.VisionError as error:
             log.warning("批量观察：%d 张一起问也没量出来（%s），回退一眼一调",
                         len(shots), error)
@@ -759,6 +770,8 @@ class Pipeline:
                          "names": [s["name"] for s in shots],
                          "joints_deg": [round(float(v), 2) for v in chosen["joints_deg"]],
                          "elapsed_s": round(elapsed, 3)}
+        self._last_batch_pick = {"name": chosen["name"],
+                                 "joints_deg": list(chosen["joints_deg"])}
         result["stages"]["look_batch"] = dict(look["batch"])
         log.info("批量观察：拍了 %d 张（%s）→ 一次请求，模型选中「%s」，用时 %.1f s",
                  len(shots), "、".join(s["name"] for s in shots),
@@ -1468,6 +1481,7 @@ class Pipeline:
     def run(self) -> dict:
         """执行一轮并在成功、失败、异常三种情况下都留现场证据。"""
         self._run_started = time.time()
+        self._attempt_no = int(getattr(self, "_attempt_no", 0)) + 1
         try:
             result = self._run_impl()
         except Exception as error:
@@ -1510,6 +1524,18 @@ class Pipeline:
         # 回位要用的那个坐标（唯一从开头留到结尾的东西）
         initial_joints_deg = list(self.client.state()["joints_deg"])
 
+        # 每一步花多久：抓取总时长里，观察（走位 + VLM）常常占一半以上，
+        # 光看总时长分不清该优化哪一步。落进 `stages.timings_s`，日志也逐段打。
+        timings: dict = {}
+        _stage_t = time.monotonic()
+
+        def _mark(name: str) -> None:
+            nonlocal _stage_t
+            now = time.monotonic()
+            timings[name] = round(now - _stage_t, 1)
+            log.info("[阶段] %-10s 用时 %5.1f s", name, timings[name])
+            _stage_t = now
+
         # ---- 1、2. 去拍照位看一眼：看清了就往下走；"这一眼没量出来"时才换几个
         #      自动规划的观察位再找（找到即停、全失败回标称位）。见 _observe ----
         look, scan_stage = self._observe(result)
@@ -1528,6 +1554,8 @@ class Pipeline:
         # 悬停位 = 物体上方 10 厘米，用**最后看准的那一眼**的量算（扫过就是扫描位那一份）。
         hover_tip = look["top_point"] + grasp.HOVER_M * look["plane"]["normal"]
         result["stages"]["hover_target_m"] = np.round(hover_tip, 4).tolist()
+
+        _mark("observe")
 
         # ---- 3. 解算抓取：顶面、承托面、框、相机位姿都用第 2 步那一份；**先算再动** ----
         # 悬停位不拍照：相机离物体只有 ~0.24 m（爪尖顶在物体上方 10 cm，相机在夹爪上、
@@ -1602,6 +1630,8 @@ class Pipeline:
             return result
         rotation = np.asarray(reach["solved"]["rotation"], dtype=float)
 
+        _mark("plan")
+
         # ---- 4. 走到悬停位，把实到的关节角记下来（第 7 步抬回这里） ----
         hover = self._walk_to_hover(hover_tip, look)
         result["stages"]["hover"] = hover
@@ -1616,6 +1646,8 @@ class Pipeline:
 
         # （夹爪在第 1 步去拍照位时就张开了，中途没有合过，这里不再重复开合：
         # 一次动作只做一次。）
+
+        _mark("hover")
 
         # ---- 5. 下爪 ----
         # 悬停位本身就是下爪起点。从话题读回当前实到关节角作为 IK 起点，直接解抓取点；
@@ -1703,6 +1735,8 @@ class Pipeline:
         # 才知道它们是不是真的骑在方块两侧（还是有一根压在顶面上）。
         result["stages"]["descend"]["joints_deg"] = [
             round(v, 2) for v in self.client.state()["joints_deg"]]
+
+        _mark("descend")
 
         # ---- 6. 合爪：远段大步、接近接触后小步逼近，顶住之后按实测开口加压捏住 ----
         # 判据是"开口被顶住不再跟着命令走"而不是"没合到命令值"：小步之下被顶住
@@ -1824,6 +1858,8 @@ class Pipeline:
                                                            target["half_size"][1])) * 1000.0)
                                      if contact else None}
 
+        _mark("close")
+
         # ---- 7. 抬起 = 走回悬停位（用第 3 步记下的那组关节角走关节空间） ----
         # 关节空间直走：同一个位置、同一段直线，腕子不会为了换一支解绕远。悬停位是
         # 第 3 步实到的那副姿势，所以这一趟就是把夹着的方块沿原路抬回去。
@@ -1871,6 +1907,8 @@ class Pipeline:
                 "抬起没回到悬停位（关节角差 %.2f°，判据 %.1f°）：夹着方块走关节空间都偏这么多。"
                 % (lift_error_deg, LIFT_MAX_ANGLE_ERROR_DEG))
 
+        _mark("lift")
+
         # ---- 8. 回位：送回 home（全零，方块仍握在手里） ----
         # 原来送回"抓取开始时的姿态"；起手若在拍照/悬停位，夹着东西举在外面重心不稳。
         # 统一回全零的 home 位，把负载收回机体附近。仍走关节空间（client.move_joints
@@ -1891,6 +1929,11 @@ class Pipeline:
         }
         if result["stages"]["lift"]["grabbed"] and not still_held:
             result["problems"].append("回初始位途中方块掉了（client.holding() 说不在了）")
+        _mark("home")
+        result["stages"]["timings_s"] = timings
+        log.info("抓取分步耗时（s）：%s；合计 %.1f s",
+                 "，".join("%s %.1f" % item for item in timings.items()),
+                 sum(timings.values()))
 
         # ---- 一致性：两路独立来源对同一物理量 ----
         result["consistency"] = self._consistency(state, look)
