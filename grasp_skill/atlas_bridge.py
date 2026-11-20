@@ -129,6 +129,11 @@ class Config:
     # 够不着时的退避重试（见 grasp_skill/backoff.py）。
     backoff: dict = field(default_factory=dict)
 
+    # 抓完回位 / 退避回 home 用的姿态（6 个关节角，度）。必须与底盘
+    # `arm_home_deg`、`piper_ctl.home_joints_deg` 一致，否则抓完底盘 guard
+    # 还会再补一次 arm/home。空 = 全零。
+    home_joints_deg: list | None = None
+
     # ── put_down 的落点 ──
     # 6 个关节角（度）。没配就在当前位张开夹爪（不动臂）。
     put_down_joints_deg: list | None = None
@@ -321,6 +326,7 @@ def on_activate():
                 observe_scan_config=config.observe_scan,
                 look_gate_config=config.look_gate,
                 look_batch_config=config.look_batch,
+                home_joints_deg=config.home_joints_deg,
                 # out_dir 空 = 不落盘（默认）。落也只落结果 JSON，不落原始帧——
                 # 帧在视觉服务那边的请求留档里。
                 out_dir=(Path(config.out_dir) if config.out_dir else None))
@@ -440,6 +446,7 @@ def _grasp_with_backoff(pipeline, config: Config | None) -> dict:
         forward_m=max(0.0, number("forward_m", 0.10)),
         settle_s=max(0.0, number("settle_s", 0.5)),
         home_on_failure=bool(backoff.get("home_on_failure", enabled)),
+        home_joints=config.home_joints_deg,
     )
 
 

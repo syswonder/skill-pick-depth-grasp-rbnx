@@ -175,7 +175,8 @@ class Pipeline:
     def __init__(self, client, calib, servo, scene: dict, out_dir: Path,
                  vision=None, observe_scan_config: dict | None = None,
                  look_gate_config: dict | None = None,
-                 look_batch_config: dict | None = None):
+                 look_batch_config: dict | None = None,
+                 home_joints_deg=None):
         self.client = client
         self.calib = calib
         # 视觉客户端（grasp_skill.vision_service.VisionClient）。"看"那一步（取帧、
@@ -192,6 +193,17 @@ class Pipeline:
         # 最后**一张请求**带 N 张图问大模型"哪张最清楚"，再按被选中那帧的相机位姿换算。
         # 关掉/服务端不支持/拍失败时自动退回「一眼一调」的老路径（见 _observe_batch）。
         self.look_batch_config = dict(look_batch_config or {})
+        # 抓完回位到哪个姿态：必须和底盘 arm-home guard、piper_ctl.home 用同一个
+        # 目标（清单 `home_joints_deg`）。默认全零；坏值退回全零并告警。
+        self.home_joints_deg = [0.0] * 6
+        try:
+            _home = [float(v) for v in (home_joints_deg or [])]
+        except (TypeError, ValueError):
+            _home = []
+        if len(_home) == 6:
+            self.home_joints_deg = _home
+        elif _home:
+            log.warning("home_joints_deg 不是 6 个数，抓取回位改用全零：%r", _home)
         if look_gate is None:
             self.gate = None
         else:
@@ -1789,7 +1801,7 @@ class Pipeline:
         # 原来送回"抓取开始时的姿态"；起手若在拍照/悬停位，夹着东西举在外面重心不稳。
         # 统一回全零的 home 位，把负载收回机体附近。仍走关节空间（client.move_joints
         # 3 度一步插值），避免腕部大角度直线路径把指间的物体扫出去。
-        home_target = [0.0] * 6
+        home_target = list(self.home_joints_deg)
         home_joints = np.asarray(self.servo(home_target), dtype=float)
         after = self.client.state()
         # 方块还在不在手里，看它离**爪尖**多远。只看夹爪开口会误报——方块挤脱了，

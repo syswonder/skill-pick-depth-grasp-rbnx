@@ -18,7 +18,10 @@ from common.robot.canbus import resolve_arm_port
 FACTOR = 1000.0
 JOINT_COUNT = 6
 # 可安全失能的位置：J5 抬 25°，避免零位时整臂压在下限上
-HOME_JOINTS_DEG = [0.0, 0.0, 0.0, 0.0, 25.0, 0.0]
+# 全零（臂平伸）= 本部署的 arm home：与 `lynx_quadruped.arm_home_deg`、
+# `piper_ctl.home_joints_deg`、抓取技能第 8 步的回位目标**必须一致**。
+# 2026-11-20 试过 25°（折臂位）：桌前会撞桌面，J5 停在 31.6°、残差 6.6°。
+HOME_JOINTS_DEG = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
 
 # 状态码 → 人话（网页与日志共用）
 ARM_STATUS_TEXT = {
