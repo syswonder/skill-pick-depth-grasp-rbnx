@@ -182,6 +182,48 @@ CONTACT_MAX_CLEARANCE_M = 0.030
 # 判空不靠它，只看最终开口（CLOSE_EMPTY_OPENING_MM）。实测：正常夹住在
 # 42.6 mm（方块 40 mm，指垫 2.6 mm）；失败那轮停在 52.2 mm（宽 12.2 mm）。
 CLOSE_CONTACT_MAX_GAP_MM = 5.0
+# 下爪前夹爪必须真的张到满开：命令 102 mm，节点按 100 mm 行程限幅，回读约 99.4 mm，
+# 所以允许比命令低 5 mm。半开（56 mm 兜底 / 51 mm 单位错误 / 被物体卡住）会让指头
+# 在下爪时蹭到物体顶面——这是代码里记录过的现场故障。
+GRIPPER_FULL_OPEN_TOL_M = 0.005
+
+
+def ensure_gripper_open(client, target_m: float,
+                        tolerance_m: float = GRIPPER_FULL_OPEN_TOL_M) -> dict:
+    """下爪前确认夹爪真的张到满开；不满就补开一次，返回前后开口的现场。
+
+    Args:
+        client: 有 state()/gripper() 的客户端（真机、测试替身同一接口）。
+        target_m: 满开口（米）。
+        tolerance_m: 回读值允许比命令低多少（节点按行程限幅，实测低约 2.6 mm）。
+
+    Returns:
+        {"target_mm", "min_mm", "before_mm", "after_mm", "retried", "ok"}；
+        补开出错时另有 "error"。第一次就不低于 min 时不发命令。
+    """
+    target = max(0.0, float(target_m))
+    minimum = max(0.0, target - float(tolerance_m))
+    before = float(client.state()["gripper_m"])
+    record = {"target_mm": round(target * 1000, 1),
+              "min_mm": round(minimum * 1000, 1),
+              "before_mm": round(before * 1000, 1),
+              "after_mm": None, "retried": False, "ok": before >= minimum}
+    if record["ok"]:
+        record["after_mm"] = record["before_mm"]
+        return record
+    log.warning("下爪前夹爪没张到满开：实际 %.1f mm（要求 ≥ %.1f mm），补开一次",
+                before * 1000, minimum * 1000)
+    try:
+        after = float(client.gripper(target))
+    except Exception as error:                     # noqa: BLE001 —— 由调用方如实上报
+        record.update(retried=True, ok=False,
+                      error="%s: %s" % (type(error).__name__, error))
+        return record
+    record.update(retried=True, after_mm=round(after * 1000, 1),
+                  ok=after >= minimum)
+    return record
+
+
 # 抬起（走回悬停位）按关节角判到位：伺服自己的到位判据是 1.0°，留点余量给 1.5°。
 LIFT_MAX_ANGLE_ERROR_DEG = 1.5
 # 下爪差这么多（米）就判定"根本没到位"，**不再合爪**，整轮作废并如实报出来。
@@ -405,7 +447,7 @@ class Pipeline:
         """
         # 量之前确认夹爪是张开的：手指挡在物体前面，这一眼就白量了。已经张着就不动它
         # ——再发一次命令要等"动过之后停住"，指头本来就在位，得白等一次超时。
-        if self.client.state()["gripper_m"] < self._opening_m() - 0.002:
+        if self.client.state()["gripper_m"] < self._opening_m() - GRIPPER_FULL_OPEN_TOL_M:
             self.client.gripper(self._opening_m())
         state = self.client.state()
         camera_base = state["camera_pose"]
@@ -1879,6 +1921,26 @@ class Pipeline:
         # 只做平移；倾角由悬停那一步的 HOVER_OBLIQUITY_DEG=35° 把关。
         if hover.get("actual_rotation") is not None:
             rotation = np.asarray(hover["actual_rotation"], dtype=float)
+        # 下爪前先确认夹爪真的张到满开：半开的指头比物体宽不了多少，下爪时会蹭到顶面。
+        # 不满就补开一次；还不行就作废（不下爪、不合爪）。前后开口都写进结果。
+        _gripper_open = ensure_gripper_open(self.client, self._opening_m())
+        result["stages"]["gripper_before_descend"] = _gripper_open
+        log.info("下爪前夹爪开口 %.1f mm（满开目标 %.1f mm，判据 ≥ %.1f mm%s）",
+                 _gripper_open["after_mm"] if _gripper_open["after_mm"] is not None
+                 else _gripper_open["before_mm"],
+                 _gripper_open["target_mm"], _gripper_open["min_mm"],
+                 "，补开过一次" if _gripper_open["retried"] else "")
+        if not _gripper_open["ok"]:
+            result["stage"] = "descend"
+            if _gripper_open.get("error"):
+                _why = "补开时出错（%s）" % _gripper_open["error"]
+            else:
+                _why = "补开一次后仍是 %.1f mm" % (_gripper_open["after_mm"] or 0.0)
+            result["problems"].append(
+                "下爪前夹爪没完全张开（实际 %.1f mm，要求 ≥ %.1f mm；%s）："
+                "夹爪可能卡住或被物体挡住；没有下爪、没有合爪，这一轮作废。"
+                % (_gripper_open["before_mm"], _gripper_open["min_mm"], _why))
+            return result
         # 没有 seed 的标定对象（仿真/假臂）走不了下爪的关节移动闸，退回一次走到抓取点。
         _approach_stop = APPROACH_STOP_ENABLED and hasattr(self.calib, "seed")
         if _approach_stop:
@@ -2179,6 +2241,8 @@ class Pipeline:
                 % (final_mm, CLOSE_EMPTY_OPENING_MM))
             result["stages"]["close"] = {
                 "steps": steps, "contact": contact,
+                "open_at_start_mm": (None if open_at_start is None
+                                     else round(open_at_start * 1000.0, 1)),
                 "final_opening_mm": final_mm,
                 "contact_wider_than_object_mm": suspect_gap_mm,
                 "timing_s": {"coarse": round(coarse_s, 2),
@@ -2194,6 +2258,8 @@ class Pipeline:
         # 落进结果里，下次"抬起来半路掉了"不用再回放。
         pinch_n = GRIPPER_KP * max(0.0, steps[-1]["actual_mm"] - steps[-1]["commanded_mm"]) / 1000.0
         result["stages"]["close"] = {"steps": steps, "contact": contact,
+                                     "open_at_start_mm": (None if open_at_start is None
+                                                          else round(open_at_start * 1000.0, 1)),
                                      "final_opening_mm": steps[-1]["actual_mm"],
                                      # 合爪各段耗时：粗步/细步/加压/等稳分别是多少。
                                      # 这一段以前 12.8 s 里 12 s 是两次 6 秒超时空等
