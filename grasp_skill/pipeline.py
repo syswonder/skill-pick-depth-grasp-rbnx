@@ -1899,7 +1899,7 @@ class Pipeline:
                 result["problems"].append(
                     "悬停到位了，但从这儿下不到物体高度（解接近点残差 %.1f mm，"
                     "可达性要收回 %.1f mm）：没有下爪、没有合爪，这一轮作废。"
-                    "让这个点够得着：把物体往臂这边挪一点，或者让狗站近一点。"
+                    "把物体往臂这边挪一点再试。"
                     % (_precheck["error_m"] * 1000, _precheck["pulled_m"] * 1000))
                 return result
             down = motion.descend_to_approach(
@@ -1995,8 +1995,8 @@ class Pipeline:
                 # little is a legitimate retry.
                 result["failure_kind"] = "out_of_reach"
                 result["problems"].append(
-                    "下爪没完成：%s。没有合爪，这一轮作废。让这个点够得着："
-                    "把物体往臂这边挪一点，或者让狗站近一点。" % why)
+                    "下爪没完成：%s。没有合爪，这一轮作废。"
+                    "把物体往臂这边挪一点再试。" % why)
             elif _approach_stop:
                 # 到没到只信到达信号，不再拿 15/25 mm 的距离闸冒充原因：没到接近点
                 # 就是没到，差多少都可能（2026-12-10 那次差得不多，照样夹空）。
