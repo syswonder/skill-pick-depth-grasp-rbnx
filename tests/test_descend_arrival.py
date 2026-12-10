@@ -103,11 +103,11 @@ def test_coarse_arrival_is_terminal_and_never_lifts():
 
 
 def test_pulled_approach_aborts_before_the_fine_path():
-    target_z = -0.168                 # 接近点 -0.158，比可达高度低 7.5 mm
+    target_z = -0.175                 # 接近点 -0.165，比可达高度低 14.5 mm
     res, log = _run(target_z)
     assert res["ok"] is False
     assert res["contact"]["detected"] is False
-    assert res.get("reach_clamped_m", 0.0) > motion.CONTACT_COARSE_TOLERANCE_M
+    assert res.get("reach_clamped_m", 0.0) > motion.REACH_PULL_ALLOW_M
     # 只走到可达高度，没有继续往下，也没有在悬停高度合爪
     assert min(point[2] for point in log) >= REACH_Z - 1e-9
     assert res["steps"] == []
@@ -120,7 +120,7 @@ def test_descent_feasible_accepts_what_the_descent_can_reach():
         calib, np.array([START[0], START[1], -0.150]), np.eye(3),
         settled_m=SETTLED, max_joint_move_deg=70.0, n_starts=4)
     assert check["ok"] is True
-    assert check["pulled_m"] <= motion.CONTACT_COARSE_TOLERANCE_M
+    assert check["pulled_m"] <= motion.REACH_PULL_ALLOW_M
 
 
 def test_descent_feasible_tolerates_a_small_clamp():
@@ -131,14 +131,25 @@ def test_descent_feasible_tolerates_a_small_clamp():
         calib, np.array([START[0], START[1], -0.153]), np.eye(3),
         settled_m=SETTLED, max_joint_move_deg=70.0, n_starts=4)
     assert check["ok"] is True
-    assert motion.REACH_CLAMP_M < check["pulled_m"] <= motion.CONTACT_COARSE_TOLERANCE_M
+    assert motion.REACH_CLAMP_M < check["pulled_m"] <= motion.REACH_PULL_ALLOW_M
+
+
+def test_descent_feasible_tolerates_a_marginal_clamp():
+    # 7.5 mm 的收回：2026-12-10 的极限位置是 6.7 mm，计划自己的横向容差是 20 mm
+    calib = EdgeCalib()
+    calib.seed(START)
+    check = motion.descent_feasible(
+        calib, np.array([START[0], START[1], -0.158]), np.eye(3),
+        settled_m=SETTLED, max_joint_move_deg=70.0, n_starts=4)
+    assert check["ok"] is True
+    assert check["pulled_m"] <= motion.REACH_PULL_ALLOW_M
 
 
 def test_descent_feasible_rejects_a_pulled_approach():
     calib = EdgeCalib()
     calib.seed(START)
     check = motion.descent_feasible(
-        calib, np.array([START[0], START[1], -0.158]), np.eye(3),
+        calib, np.array([START[0], START[1], -0.165]), np.eye(3),
         settled_m=SETTLED, max_joint_move_deg=70.0, n_starts=4)
     assert check["ok"] is False
-    assert check["pulled_m"] > motion.CONTACT_COARSE_TOLERANCE_M
+    assert check["pulled_m"] > motion.REACH_PULL_ALLOW_M

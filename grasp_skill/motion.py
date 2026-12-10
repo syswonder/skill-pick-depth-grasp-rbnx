@@ -247,6 +247,12 @@ CONTACT_COARSE_GAP_M = 0.010    # 接近点：计划抓取点上方这么多（�
 # 粗段不要求 2 mm 级到位：位置伺服静摩擦的稳态偏差实测 2–3 mm，按 move_tip 的
 # 2 mm 判据经常判"没走到"、整轮作废。差 6 mm 以内都算到达。
 CONTACT_COARSE_TOLERANCE_M = 0.006
+# 接近点允许被可达性收回多少（米）。这是"从实到的悬停够不够得着"的余量，和粗段的
+# 伺服跟随误差（上面那 6 mm）不是一回事：
+#   - 两次旧故障收回 15.7 / 16.6 mm（那是细步回抬，已修掉）；
+#   - 成功 0–2.1 mm；2026-12-10 的极限位置收到 6.7 mm（计划自己允许 20 mm 横向）。
+# 10 mm 让"差一点点"的位置可以尝试，同时仍挡住那两次 16 mm 的故障现场。
+REACH_PULL_ALLOW_M = 0.010
 
 
 def approach_tip(target_tip, direction, gap_m: float) -> np.ndarray:
@@ -265,10 +271,9 @@ def descent_feasible(calib, approach_tip, rotation, *, settled_m: float,
                      n_starts: int = 8) -> dict:
     """从 seed 记的当前姿态出发，按真正下爪那一步的判据，能不能到接近点。
 
-    下爪的粗段走的就是这条路：可达性收回不超过粗段的到达容差
-    （CONTACT_COARSE_TOLERANCE_M），IK 残差不超过 solve 的判据 settled_m。
-    收得比这多，说明目标根本不在它该在的高度/位置；够不着就返回 ok=False，
-    调用方应该在动臂之前作废这一轮，而不是走到一半再问。
+    下爪的粗段走的就是这条路：可达性收回不超过 REACH_PULL_ALLOW_M，IK 残差
+    不超过 solve 的判据 settled_m。收得比这多，说明目标根本不在它该在的位置；
+    够不着就返回 ok=False，调用方应该在动臂之前作废这一轮，而不是走到一半再问。
 
     Returns:
         {"ok", "pulled_m", "error_m", "command_tip_m", "solved"}。
@@ -279,7 +284,7 @@ def descent_feasible(calib, approach_tip, rotation, *, settled_m: float,
     command, pulled, solved = clamp_reachable(
         calib, approach_tip, rotation, n_starts=n_starts, solve_kwargs=kwargs)
     error = float((solved or {}).get("position_error_m") or 0.0)
-    return {"ok": pulled <= CONTACT_COARSE_TOLERANCE_M and error <= float(settled_m),
+    return {"ok": pulled <= REACH_PULL_ALLOW_M and error <= float(settled_m),
             "pulled_m": float(pulled), "error_m": error,
             "command_tip_m": np.asarray(command, dtype=float).tolist(),
             "solved": solved}
@@ -321,7 +326,7 @@ def descend_to_approach(calib, move, target_tip, rotation, direction,
                 "joints_deg": joints_deg, "steps": [],
                 "why": coarse.get("why") or "下爪第一段没解出 IK"}
     clamped = float(coarse.get("reach_clamped_m") or 0.0)
-    if clamped > CONTACT_COARSE_TOLERANCE_M:
+    if clamped > REACH_PULL_ALLOW_M:
         # 接近点本身被可达性收回来了：目标不在 IK 能到的位置。绝不能用"收回后的点"
         # 冒充接近点去合爪——那正是 2026-12-10 在悬停高度夹空的那条路。
         return {"ok": False, "contact": {"detected": False}, "rounds": len(history),
@@ -329,7 +334,7 @@ def descend_to_approach(calib, move, target_tip, rotation, direction,
                 "solved": solved, "joints_deg": joints_deg, "steps": [],
                 "reach_clamped_m": clamped,
                 "why": "接近点从悬停够不着：IK 把目标收回了 %.1f mm（容差 %.1f mm）"
-                       % (clamped * 1000.0, CONTACT_COARSE_TOLERANCE_M * 1000.0)}
+                       % (clamped * 1000.0, REACH_PULL_ALLOW_M * 1000.0)}
     coarse_err = float(coarse.get("error_m") or 0.0)
     if coarse_err > max(CONTACT_COARSE_TOLERANCE_M, 1e-6):
         # 粗段差得太多（>6 mm）：多半真够不着，或一开始就撞着别的东西。交给上层判。

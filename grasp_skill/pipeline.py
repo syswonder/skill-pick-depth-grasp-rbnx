@@ -2046,7 +2046,7 @@ class Pipeline:
             #   "从这儿够不太到"，跟碰撞无关；报"被顶住了"会让人去查碰撞，方向全错。
             #   收下了、也走了、但停在半路 → 那才可能是被东西挡住。
             clamped = float(down.get("reach_clamped_m") or 0.0)
-            if _keep_fallback or clamped > motion.CONTACT_COARSE_TOLERANCE_M:
+            if _keep_fallback or clamped > motion.REACH_PULL_ALLOW_M:
                 why = str(down.get("why") or "").strip()
                 if not why:
                     why = ("**从悬停位解不到那个接近点**（最接近的解也差 %.1f mm），"
