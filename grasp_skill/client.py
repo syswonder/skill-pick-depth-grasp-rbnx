@@ -205,6 +205,7 @@ class Client(Node):
         # calib.flange 返回的**已经是基座系**，所以不再乘 to_base（那是给话题的世界系用的）。
         flange_base = self.calib.flange(self._joints["joints_deg"])
         tip = self.calib.tip(flange_base)
+        now = time.monotonic()
         return {
             "joints_deg": self._joints["joints_deg"].tolist(),
             "gripper_m": float(self._joints["gripper_m"]),
@@ -212,6 +213,11 @@ class Client(Node):
             "tip": tip,
             "camera_pose": flange_base @ self.calib.X,
             "end_pose_world": self._end_pose,
+            # 这一帧状态的新鲜度：查"拍这一帧时臂还在不在动"用。
+            "joints_stamp": self._joints.get("stamp"),
+            "joints_age_s": round(now - self._seen.get("joints", 0.0), 3),
+            "end_pose_age_s": round(now - self._seen.get("end_pose", 0.0), 3),
+            "stale_sources": self.stale_sources(),
         }
 
     # ---------- 臂 ----------
@@ -311,7 +317,12 @@ class Client(Node):
             now = float(self._joints["gripper_m"])
             if start is None:
                 start = now
-            if abs(now - start) > GRIPPER_MOVE_M:
+            # "动过"必须是**朝命令方向**动过：下爪那段刚发过"张开"，指头还在往张开位
+            # 走的路上时，合爪第一条命令发出去，读数会继续变大——那是上一条命令的余程，
+            # 不是这条命令生效了。把它算成 moved=True，gripper() 就会在 99.3 mm（全开）
+            # 2.4 秒就返回，合爪那一段随即在全开位判成"被顶住"（实测 2026-11-30 18:00）。
+            if (abs(now - start) > GRIPPER_MOVE_M
+                    and (self._gripper_cmd - start) * (now - start) > 0.0):
                 moved = True
             stable = stable + 1 if (last is not None and abs(now - last) < GRIPPER_STABLE_M) else 0
             last = now

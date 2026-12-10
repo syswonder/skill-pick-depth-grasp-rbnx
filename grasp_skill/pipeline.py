@@ -77,8 +77,10 @@ OPENING_M = 0.056              # 张开：开口宽度（米）——没有夹�
 # 这个，kp 见 piper.xml 的夹爪执行器）。实测 0.34 N 抬不起方块、1.68 N 抬得起。
 CLOSE_COARSE_OPENINGS_M = (0.044, 0.0425)      # 远段大步（接触宽度 ~40 mm 之上）
 CLOSE_FINE_STEP_M = 0.0005                     # 接近接触后的小步，也是加压的步长
-CLOSE_FINE_LIMIT_M = 0.034                     # 小步的终点（低于任何可能的接触宽度）
+CLOSE_FINE_LIMIT_M = 0.010                     # 小步的终点（低于本部署所有物体，空夹时能合到 2 cm 以下）
+CLOSE_EMPTY_OPENING_MM = 20.0                  # 判空只看最终开口：合到 2 cm 以下 = 指间是空的
 CLOSE_BLOCKED_TOL_M = 0.00025                  # 开口没跟着命令走这么多 = 被顶住
+CLOSE_STARTED_TOL_M = 0.010                    # 从张开位合进去这么多，才算"真的在合"
 CLOSE_SQUEEZE_N = 2.5                          # 顶住之后加压到的捏力（牛顿，两指合计）
                                                # 1.2 → 2.5：原来的 1.2 压在**自己量的阈值
                                                # 之下**（注释里那句"0.34 N 抬不起、1.68 N
@@ -111,13 +113,13 @@ DESCEND_MAX_JOINT_MOVE_DEG = 70.0
 # 悬停那一步**只**保一条判据：从这儿能一步下到抓取点（descends_from）。下面这三条是
 # 位置/姿态精度，在悬停这儿冗余——下爪是按臂实到的关节角重新解 IK 的，悬停偏一点会被
 # 它吃掉。放得比抓取那一步宽，是为了别让"路过"的姿势把整轮卡死。
-HOVER_LATERAL_TOL_M = 0.015
+HOVER_LATERAL_TOL_M = 0.030
 HOVER_ALONG_TOL_M = 0.030
 HOVER_CLOSING_TOL_DEG = 20.0
 # 悬停这一步工具轴允许歪多少。**和抓取那一步的 `grasp.MAX_OBLIQUITY_DEG`（12°）分开**：
 # 那个管的是"两指别斜着切进去"（抓握质量，会变成线接触、夹不稳），悬停只是路过，
 # 歪一点不影响抓，而歪一点往往正好是"这个位置竖直够不着"的解药。
-HOVER_OBLIQUITY_DEG = 25.0
+HOVER_OBLIQUITY_DEG = 35.0
 HOVER_TOLERANCE_M = 0.018      # 悬停到位判据（18 mm）。悬停只是路过，下爪那一步按
                                # **实到**的关节角重新解 IK，偏几毫米会被吃掉。
                                # 5 → 18 mm 的现场依据（2026-11-19 16:00 那次）：命令
@@ -128,11 +130,59 @@ HOVER_TOLERANCE_M = 0.018      # 悬停到位判据（18 mm）。悬停只是路
                                # ~0.5 m → 1° ≈ 8.7 mm），多走几轮也收敛不下去。
 # 注：环带、有效深度占比那些**视觉参数**（RING_* / MIN_FILLED_FRACTION）不在这儿了——
 # 跟着算法进了视觉服务（service/perception/grasp_geometry）。本文件不该再有视觉的调参。
-DESCEND_ABORT_M = 0.015
-# 合爪时"顶住"的开口比物体宽出这么多，就不算夹住：那只说明指头没贴到物体上
-# （骑在方块边上、或先撞上了别的），挤压是白压、抬起是抬空手。实测：正常夹住在
-# 42.6 mm（方块 40 mm，指垫 2.6 mm）；失败那轮停在 52.2 mm（宽 12.2 mm）——
-# 现场看着就是"夹具没闭合"，而程序以为夹住了。
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        return default
+
+
+# 下爪"停在半路"的判据**按方向拆成两条**（都能用环境变量改，现场调参不必改代码）。
+# 为什么必须拆：实测（2026-11-30 11:24）爪尖竖直只差 2.5 mm（离面 14.9 mm、计划 11.2 mm，
+# 这个高度照样能夹），但横向差 15.8 mm —— 3D 距离 16.0 mm 一头撞上单条 15 mm 闸，于是
+# "走到底了却不合爪"。横向 16 mm 正是这条臂位置伺服的静摩擦稳态偏差量级（J2 力臂
+# ~0.5 m，1° ≈ 8.7 mm），会**稳定复现**，不是偶发。物理上：开口 100 mm、物体 41.5 mm，
+# 横向偏 16 mm 时两侧仍有 13 mm 余量，夹得住；真正危险的是**竖直**差得多（爪尖还悬在
+# 物体上方很高 → 合爪夹空、或压在台面上）。
+# 设成 0 或很大的数就等于"关掉这道闸"：ROBONIX_GRASP_DESCEND_ABORT_MM=999
+DESCEND_ABORT_M = _env_float("ROBONIX_GRASP_DESCEND_ABORT_MM", 15.0) / 1000.0
+DESCEND_LATERAL_ABORT_M = _env_float("ROBONIX_GRASP_DESCEND_LATERAL_MM", 25.0) / 1000.0
+# 爪尖离承托面的硬下限（米）。下爪"算到位"的判据是按夹爪开口/物体宽度现算的
+# （grasp.descend_settled_m，实测会放到 14 mm），比爪尖该留的间隙（7–11 mm）还宽，
+# 而且只看距离范数、不看方向 —— 于是"向下偏 7.9 mm"会被判成可接受，指头压在台面上
+# （11-27 09:55 实测：计划停在面上 10.6 mm，实到 1–2 mm）。低于这个下限就沿法向抬回去。
+MIN_TIP_CLEARANCE_M = 0.005
+# 抬回时瞄的高度（米）：比下限留 2 mm 余量，避免抬回去又掉到门限上。
+CLEARANCE_BACKOFF_M = 0.007
+
+
+# ---- 接触即停（下爪最后一段） ----
+# 位置伺服没有力反馈：只要目标点比真实承托面低（面拟合偏 / TCP 长度偏 / 下爪残差
+# 朝下），臂就会一路"努力"到那个点——现场看到的就是指头重重顶在台面上。算准一点只能
+# 减少概率，治不了根；得让"顶住了"变成一次可观测的事件：最后 10 mm 拆成 2 mm 小步，
+# 每步读回实到爪尖，指令走不动（跟随误差跳起来、且方向是"没顶下去"）就停。
+# 关掉它（ROBONIX_GRASP_CONTACT_STOP=0）退回原来"一次走到目标点"，用来做 A/B 对照。
+def _env_bool(name: str, default: bool) -> bool:
+    raw = (os.environ.get(name) or "").strip().lower()
+    if not raw:
+        return default
+    return raw not in ("0", "false", "off", "no")
+
+
+CONTACT_STOP_ENABLED = _env_bool("ROBONIX_GRASP_CONTACT_STOP", True)
+CONTACT_STEP_MM = float(os.environ.get("ROBONIX_GRASP_CONTACT_STEP_MM") or 2.0)
+CONTACT_TRACK_ERR_MM = float(os.environ.get("ROBONIX_GRASP_CONTACT_ERR_MM") or 2.5)
+CONTACT_COARSE_GAP_MM = float(os.environ.get("ROBONIX_GRASP_CONTACT_GAP_MM") or 10.0)
+# 接触发生在离拟合面这么高（米）以上，就不是"贴到面上"，而是撞到了别的东西。
+CONTACT_MAX_CLEARANCE_M = 0.030
+# 合爪时"顶住"的开口比物体宽出这么多，只记一条"可疑"（多半是宽度估小了，或指头骑边）——
+# 判空不靠它，只看最终开口（CLOSE_EMPTY_OPENING_MM）。实测：正常夹住在
+# 42.6 mm（方块 40 mm，指垫 2.6 mm）；失败那轮停在 52.2 mm（宽 12.2 mm）。
 CLOSE_CONTACT_MAX_GAP_MM = 5.0
 # 抬起（走回悬停位）按关节角判到位：伺服自己的到位判据是 1.0°，留点余量给 1.5°。
 LIFT_MAX_ANGLE_ERROR_DEG = 1.5
@@ -242,6 +292,8 @@ class Pipeline:
         过不过关——给抓之前确认现场、或者抓失败后查原因用。
         """
         self._t0 = time.monotonic()
+        self._run_started = time.time()
+        self._run_dir = None
         achieved = self.servo(self._photo_pose())
         self.client.gripper(self._opening_m())
         self._mark_stage("photo")
@@ -262,8 +314,10 @@ class Pipeline:
         else:
             look = self._look("photo")
         result["stages"]["look_photo"] = look.get("report")
+        result["stages"]["look"] = self._look_record(look)
         if not look["ok"]:
             result["problems"].append("在拍照位没看准：" + look["why"])
+            self._write_run_artifacts(result)
             return result
         # 缓存这一份测量：紧接着的 pick 若目标和臂位都没变，直接用它（见 _take_cached_look）。
         self._look_cache = {"look": look, "mono": time.monotonic(),
@@ -281,6 +335,7 @@ class Pipeline:
         }
         if getattr(self.calib, "gripper", None) is None:
             result["problems"].append("计划没通过：这份标定里没有夹爪尺寸（gripper_size）")
+            self._write_run_artifacts(result)
             return result
         plan = grasp.plan(look["top_point"], look["plane"], look["long_axis"],
                           look["closing"], look["footprint_width"], self.calib.gripper)
@@ -297,8 +352,10 @@ class Pipeline:
         }
         if not plan["ok"]:
             result["problems"].append("计划没通过：" + "；".join(plan["problems"]))
+            self._write_run_artifacts(result)
             return result
         result["ok"] = True
+        self._write_run_artifacts(result)
         return result
 
     def _target_name(self) -> str:
@@ -724,7 +781,7 @@ class Pipeline:
                     # 第一站就张爪：批量路径跳过了"先去标称位开爪"，指头挡镜头就白拍
                     self.client.gripper(self._opening_m())
                 state = self.client.state()
-                snapshot = self.vision.capture(label=name)
+                captured = self.vision.capture(label=name)
             except vision_service.VisionError as error:
                 log.warning("批量观察：拍「%s」失败（%s），回退一眼一调", name, error)
                 return None, None
@@ -732,10 +789,23 @@ class Pipeline:
                 log.warning("批量观察：走到「%s」失败（%s: %s），回退一眼一调",
                             name, type(error).__name__, error)
                 return None, None
+            # 新版 capture 回现场 dict（帧号/时间）；旧实现/测试替身回 snapshot_id 字符串。
+            if isinstance(captured, dict):
+                snapshot_id = str(captured.get("snapshot_id") or "")
+                frame_id = str(captured.get("frame_id") or "")
+                captured_at = captured.get("captured_at")
+            else:
+                snapshot_id = str(captured or "")
+                frame_id = ""
+                captured_at = None
             shots.append({"name": name,
                           "joints_deg": [float(v) for v in state["joints_deg"]],
                           "camera_base": np.asarray(state["camera_pose"], dtype=float),
-                          "snapshot_id": snapshot})
+                          "snapshot_id": snapshot_id,
+                          "frame_id": frame_id,
+                          "captured_at": captured_at,
+                          "capture_mono": round(time.monotonic(), 3),
+                          "state": _state_snapshot(state)})
 
         try:
             measured = self.vision.locate_batch(
@@ -765,11 +835,35 @@ class Pipeline:
         look = self._observation_from_measured(
             measured, chosen["camera_base"], "2-look-batch")
         elapsed = time.monotonic() - started
+        batch_shots = []
+        for shot in shots:
+            state = shot.get("state") or {}
+            batch_shots.append({
+                "name": shot["name"],
+                "joints_deg": [round(float(v), 2) for v in shot["joints_deg"]],
+                "camera_base": np.round(shot["camera_base"], 6).tolist(),
+                "camera_height_m": round(float(shot["camera_base"][2, 3]), 4),
+                "snapshot_id": shot["snapshot_id"],
+                "frame_id": shot["frame_id"],
+                "captured_at": shot["captured_at"],
+                "capture_mono": shot["capture_mono"],
+                "joints_stamp": state.get("joints_stamp"),
+                "joints_age_s": state.get("joints_age_s"),
+                "end_pose_age_s": state.get("end_pose_age_s"),
+                "stale_sources": state.get("stale_sources"),
+                "gripper_m": state.get("gripper_m"),
+                "state": state,
+            })
         look["batch"] = {"pose": chosen["name"], "index": index,
                          "tried": len(shots),
                          "names": [s["name"] for s in shots],
                          "joints_deg": [round(float(v), 2) for v in chosen["joints_deg"]],
-                         "elapsed_s": round(elapsed, 3)}
+                         "elapsed_s": round(elapsed, 3),
+                         "batch_dir": (measured.get("batch_dir")
+                                       if isinstance(measured, dict) else None),
+                         "detector_batch": (measured.get("batch")
+                                            if isinstance(measured, dict) else None),
+                         "shots": batch_shots}
         self._last_batch_pick = {"name": chosen["name"],
                                  "joints_deg": list(chosen["joints_deg"])}
         result["stages"]["look_batch"] = dict(look["batch"])
@@ -830,7 +924,7 @@ class Pipeline:
             try:
                 self.servo(joints)
                 state = self.client.state()
-                snapshot = self.vision.capture(label=label)
+                captured = self.vision.capture(label=label)
                 measured = self.vision.locate(target=self._target_name())
             except Exception as error:                       # noqa: BLE001 —— 试错路径，失败就换方向
                 attempts.append({"label": label, "ok": False,
@@ -839,11 +933,25 @@ class Pipeline:
                 continue
             camera_base = np.asarray(state["camera_pose"], dtype=float)
             look = self._observation_from_measured(measured, camera_base, label)
+            if isinstance(captured, dict):
+                snapshot_id = str(captured.get("snapshot_id") or "")
+                frame_id = str(captured.get("frame_id") or "")
+                captured_at = captured.get("captured_at")
+            else:
+                snapshot_id = str(captured or "")
+                frame_id = ""
+                captured_at = None
             look["batch"] = {"pose": label, "index": 0, "tried": 1, "names": [label],
                              "joints_deg": [round(float(v), 2) for v in joints],
                              "reaim_from": base["name"],
                              "reaim_delta_deg": round(float(delta), 2),
-                             "snapshot_id": snapshot,
+                             "snapshot_id": snapshot_id,
+                             "frame_id": frame_id,
+                             "captured_at": captured_at,
+                             "capture_mono": round(time.monotonic(), 3),
+                             "state": _state_snapshot(state),
+                             "batch_dir": (measured.get("batch_dir")
+                                           if isinstance(measured, dict) else None),
                              "attempts": attempts}
             result.setdefault("stages", {})["look_reaim"] = {
                 "from": base["name"], "pose": label,
@@ -1275,9 +1383,13 @@ class Pipeline:
         会忽略不认识的键，所以这里直接读原始配置。
         """
         if observe_scan is None:
-            return []
+            return self._plan_retry_batch_views()
         if self.observe_scan_config.get("plan_views") is False:
-            return []
+            # 关掉「自动规划观察位」不等于"没有别的位可换"：批量观察的那几个候选位
+            # 本身就是挑过的相机位。现场实测（胡萝卜放纸箱盖）：批量观察选中 rec2 那一张，
+            # 承托面偏 23.5° → planner 报「姿态偏 23.4°，超过允许的 20°」，而同一场景的
+            # 标称位只有 3.1°。退回批量候选位重看一眼就能规划，不必真的撒点。
+            return self._plan_retry_batch_views()
         try:
             limit = int(self.observe_scan_config.get("plan_retry_views",
                                                      self.PLAN_RETRY_VIEWS)
@@ -1329,6 +1441,47 @@ class Pipeline:
                               "deviation_deg": view.get("deviation_deg")})
                 if len(views) >= limit:
                     return views
+        return views
+
+    def _plan_retry_batch_views(self) -> list:
+        """plan_views 关掉时的退路：直接换用批量观察的那几个候选位再看一眼。
+
+        批量观察已经证明这些位"看得见目标"（否则那张图不会进候选），规划被拒往往只是
+        某一站的承托面量歪了。退回标称位/其它锚点重看一眼，比在标称位周围重新撒点更省
+        时间，也不依赖 `observe_scan.plan_views`。标称位本身已经规划过一次，跳过它。
+
+        Returns:
+            [{"label": "3-plan-retry-<位名>", "joints_deg": [...], "deviation_deg": None}, ...]
+        """
+        try:
+            if not self._batch_config().get("enabled"):
+                return []
+            poses = self._batch_poses()
+        except Exception as error:                   # noqa: BLE001 —— 补救路径，坏了就当没有
+            log.warning("规划重试：取批量候选位失败（%s: %s），不换位",
+                        type(error).__name__, error)
+            return []
+        try:
+            limit = int(self.observe_scan_config.get("plan_retry_views",
+                                                     self.PLAN_RETRY_VIEWS) or 0)
+        except (TypeError, ValueError):
+            limit = self.PLAN_RETRY_VIEWS
+        if limit <= 0:
+            return []
+        photo = list(self._photo_pose())
+        views = []
+        for name, joints in poses:
+            target = [float(v) for v in joints]
+            if self._pose_seen(target, [photo]):
+                continue                             # 标称位已经试过，别重复拍
+            views.append({"label": "3-plan-retry-%s" % name,
+                          "joints_deg": target,
+                          "deviation_deg": None})
+            if len(views) >= limit:
+                break
+        if views:
+            log.info("规划重试：改用批量候选位重新看 %d 个（%s）",
+                     len(views), "、".join(view["label"] for view in views))
         return views
 
     def _walk_to_hover(self, hover_tip, look: dict) -> dict:
@@ -1449,10 +1602,14 @@ class Pipeline:
         """
         result = {"ok": False, "action": "check", "problems": [], "stages": {}}
         self._t0 = time.monotonic()
+        self._run_started = time.time()
+        self._run_dir = None
         look = self._look("0-check-look")
         result["stages"]["look_photo"] = look.get("report")     # 报告里与真抓一个口径
+        result["stages"]["look"] = self._look_record(look)
         if not look["ok"]:
             result["problems"].append("没看准：" + look["why"])
+            self._write_run_artifacts(result)
             return result
         plan = grasp.plan(look["top_point"], look["plane"], look["long_axis"],
                           look["closing"], look["footprint_width"], self.calib.gripper)
@@ -1463,24 +1620,38 @@ class Pipeline:
             "hover_tip_m": np.round(plan["hover_tip"], 4).tolist(),
             "grasp_tip_m": (None if plan["grasp_tip"] is None
                             else np.round(plan["grasp_tip"], 4).tolist()),
+            "problems": list(plan.get("problems") or []),
         }
         if not plan["ok"]:
             result["problems"].append("计划没通过：" + "；".join(plan["problems"]))
+            self._write_run_artifacts(result)
             return result
         reach = motion.plan_reach(self.calib, plan,
                                   tilt_limit_deg=grasp.MAX_OBLIQUITY_DEG, n_starts=8)
-        result["stages"]["reach"] = {"ok": reach["ok"], "why": reach.get("why", ""),
-                                     "tilt_deg": reach.get("tilt_deg"),
-                                     "closing_offset_deg": reach.get("closing_offset_deg")}
+        result["stages"]["reach"] = {
+            "ok": reach["ok"], "why": reach.get("why", ""),
+            "tilt_deg": reach.get("tilt_deg"),
+            "closing_offset_deg": reach.get("closing_offset_deg"),
+            "verdict": reach.get("verdict"), "tried": reach.get("tried"),
+            "tolerances": {
+                "lateral_tol_m": grasp.LATERAL_TOL_M,
+                "along_tol_m": grasp.ALONG_TOL_M,
+                "max_obliquity_deg": grasp.MAX_OBLIQUITY_DEG,
+                "closing_off_plane_tol_deg": grasp.CLOSING_OFF_PLANE_TOL_DEG,
+            },
+        }
         if not reach["ok"]:
             result["problems"].append("够不着：" + reach.get("why", ""))
+            self._write_run_artifacts(result)
             return result
         result["ok"] = True
+        self._write_run_artifacts(result)
         return result
 
     def run(self) -> dict:
         """执行一轮并在成功、失败、异常三种情况下都留现场证据。"""
         self._run_started = time.time()
+        self._run_dir = None
         self._attempt_no = int(getattr(self, "_attempt_no", 0)) + 1
         try:
             result = self._run_impl()
@@ -1574,8 +1745,15 @@ class Pipeline:
             # 规划不过关不等于"这个目标抓不了"：先换几个观察位重新看一眼再规划。
             # 现场实测（土豆在 20° 的斜坡垫上）：标称位横向差 20~26 mm、姿态偏 20°，
             # 换个更近/更正的角度后这两个数常常能掉进容差里。
+            photo_reach = verdict.get("reach") or {}
             tried = [{"view": "photo", "kind": verdict.get("kind"),
-                      "why": verdict.get("why")}]
+                      "why": verdict.get("why"),
+                      "request_id": look.get("request_id"),
+                      "batch_pose": (look.get("batch") or {}).get("pose"),
+                      "batch_dir": (look.get("batch") or {}).get("batch_dir"),
+                      "tilt_deg": photo_reach.get("tilt_deg"),
+                      "closing_offset_deg": photo_reach.get("closing_offset_deg"),
+                      "verdict": photo_reach.get("verdict")}]
             won = False
             for view in self._plan_retry_views():
                 try:
@@ -1590,8 +1768,13 @@ class Pipeline:
                     tried.append({"view": view["label"], "why": retry_look["why"]})
                     continue
                 verdict = self._plan_and_reach(retry_look)
+                retry_reach = verdict.get("reach") or {}
                 tried.append({"view": view["label"], "kind": verdict.get("kind"),
-                              "why": verdict.get("why")})
+                              "why": verdict.get("why"),
+                              "request_id": retry_look.get("request_id"),
+                              "tilt_deg": retry_reach.get("tilt_deg"),
+                              "closing_offset_deg": retry_reach.get("closing_offset_deg"),
+                              "verdict": retry_reach.get("verdict")})
                 if verdict["ok"]:
                     look = retry_look
                     plane_normal = np.asarray(look["plane"]["normal"], dtype=float)
@@ -1623,6 +1806,25 @@ class Pipeline:
             # 名义宽度（half_size 的 2×min）在物体歪着躺时会差好几毫米（见合爪那段）。
             "footprint_width_mm": (None if plan.get("footprint_width_m") is None
                                    else plan["footprint_width_m"] * 1000),
+        }
+        result["stages"]["look"] = self._look_record(look)
+        result["stages"]["plan"]["problems"] = list(plan.get("problems") or [])
+        result["stages"]["plan"]["hover_tip_m"] = np.round(plan["hover_tip"], 4).tolist()
+        result["stages"]["reach"] = {
+            "ok": reach.get("ok"),
+            "why": reach.get("why"),
+            "tilt_deg": reach.get("tilt_deg"),
+            "closing_offset_deg": reach.get("closing_offset_deg"),
+            "verdict": reach.get("verdict"),
+            "tried": reach.get("tried"),
+            "note": reach.get("note"),
+            "validate_rejected": reach.get("validate_rejected"),
+            "tolerances": {
+                "lateral_tol_m": grasp.LATERAL_TOL_M,
+                "along_tol_m": grasp.ALONG_TOL_M,
+                "max_obliquity_deg": grasp.MAX_OBLIQUITY_DEG,
+                "closing_off_plane_tol_deg": grasp.CLOSING_OFF_PLANE_TOL_DEG,
+            },
         }
         if not reach["ok"]:
             result["problems"].append("够不着：" + reach.get("why", ""))
@@ -1656,14 +1858,35 @@ class Pipeline:
         if hasattr(self.calib, "seed"):
             self.calib.seed(before_descend)
         descend_settled = grasp.descend_settled_m(self.calib.gripper, plan.get("footprint_width_m"))
+        # 再套一道上限：残差只比距离、不看方向，判据比爪尖间隙还宽时，向下偏的那部分
+        # 就会被当成"可接受"（见 5.4 那段注释）。这里让判据不超过"计划离面高度 − 3 mm"，
+        # 保证即使残差全部朝下，爪尖也还停在面上方至少 3 mm。
+        tip_plan_m = float(plan.get("tip_height_m") or 0.0)
+        if tip_plan_m > 0.0:
+            descend_settled = min(descend_settled, max(0.002, tip_plan_m - 0.003))
+        descend_settled_mm = descend_settled * 1000
         descend_kwargs = ({"max_joint_move_deg": DESCEND_MAX_JOINT_MOVE_DEG,
                            "settled_m": descend_settled}
                           if hasattr(self.calib, "seed") else {})
         # 先留一份这一步要用的目标姿态：下面为了后续步骤会把 rotation 换成**实到的**
         # 姿态，而日志里要拿"目标"去跟悬停站成的姿态比（见 hover_vs_target_deg）。
         descend_target_rotation = np.asarray(rotation, dtype=float).copy()
-        down = motion.move_tip(self.calib, self.servo, plan["grasp_tip"], rotation,
-                               rounds=2, n_starts=8, **descend_kwargs)
+        # 2026-12-03 热修：悬停实到姿态和严格垂直目标差 8–19°，下爪硬转回严格垂直时，
+        # 在 0.52 m 的边缘位置会 keep_fallback（差 112–123 mm）。下爪沿用悬停实到姿态，
+        # 只做平移；倾角由悬停那一步的 HOVER_OBLIQUITY_DEG=35° 把关。
+        if hover.get("actual_rotation") is not None:
+            rotation = np.asarray(hover["actual_rotation"], dtype=float)
+        if CONTACT_STOP_ENABLED:
+            down = motion.descend_contact(
+                self.calib, self.servo, plan["grasp_tip"], rotation,
+                direction=-np.asarray(plane_normal, dtype=float), n_starts=8,
+                step_m=CONTACT_STEP_MM / 1000.0,
+                track_err_m=CONTACT_TRACK_ERR_MM / 1000.0,
+                coarse_gap_m=CONTACT_COARSE_GAP_MM / 1000.0,
+                **descend_kwargs)
+        else:
+            down = motion.move_tip(self.calib, self.servo, plan["grasp_tip"], rotation,
+                                   rounds=2, n_starts=8, **descend_kwargs)
         descend_debug = getattr(self.calib, "last_solve_debug", None)
         state = self.client.state()
         # 后续每一步（抬起）都用**实到的那副姿态**当目标：夹爪绕工具轴 180°
@@ -1673,6 +1896,7 @@ class Pipeline:
         tip_now = np.asarray(state["tip"], dtype=float)
         result["stages"]["descend"] = {
             "rounds": down["rounds"], "error_mm": (down["error_m"] or 0.0) * 1000,
+            "settled_mm": descend_settled_mm,
             "tip_m": np.round(tip_now, 4).tolist(),
             "tip_height_planned_mm": plan["tip_height_m"] * 1000,
             "tip_height_actual_mm": float((tip_now - np.asarray(look["plane"]["point"], dtype=float))
@@ -1696,13 +1920,42 @@ class Pipeline:
             # 这一刀每一轮的完整记录（目标/命令/实到的爪尖、每轮的 IK 误差与关节移动）。
             # move_tip 一直在记，只是之前没往结果里放。
             "history": down["history"],
+            # 接触即停的结果：detected/step/track_mm/along_mm/tip_m。steps 是每一小步的
+            # 命令点与实到点——"到底是在面上停的、还是半路撞到了别的"，看这张表就清楚。
+            "contact": down.get("contact"),
+            "contact_steps": down.get("steps"),
         }
+        contact_info = down.get("contact") or {"detected": False}
+        contacted = bool(contact_info.get("detected"))
+        _keep_fallback = (descend_debug or {}).get("selected") == "keep_fallback"
+        if contacted and _keep_fallback:
+            log.info("下爪一步没动（keep_fallback）——把“接触”当够不着处理，不是碰到障碍")
+        elif contacted:
+            if contact_info.get("reason") == "within_settled":
+                log.info("下爪已到可达高度（离规划点 %.1f mm），不再下探，直接合爪",
+                         contact_info.get("track_mm", 0.0))
+            else:
+                log.info("下爪接触到东西了：第 %s 小步，跟随误差 %.1f mm（朝上 %.1f mm），"
+                         "停在 %s —— 不再往下压",
+                         contact_info.get("step"), contact_info.get("track_mm"),
+                         contact_info.get("along_mm"),
+                         np.round(np.asarray(contact_info.get("tip_m"), dtype=float), 4).tolist())
         log.info("下爪：悬停姿态与目标姿态差 %.1f°，实到爪尖差 %.1f mm，求解分支=%s",
                  result["stages"]["descend"]["hover_vs_target_deg"],
                  (down["error_m"] or 0.0) * 1000,
                  (descend_debug or {}).get("selected", "无记录"))
 
-        if (down["error_m"] or 0.0) > DESCEND_ABORT_M:
+        # 残差拆成"竖直"和"横向"再判（原因见上面 DESCEND_ABORT_M 的注释）：竖直差得多
+        # 才是真危险，横向差几厘米只是没对正，两根指头仍骑在物体两侧。
+        _tip_stop = np.asarray(self.client.state()["tip"], dtype=float)
+        _err_vec = np.asarray(plan["grasp_tip"], dtype=float) - _tip_stop
+        _err_vert = float(_err_vec @ plane_normal)          # >0：比计划点还高
+        _err_lat = float(np.linalg.norm(_err_vec - _err_vert * plane_normal))
+        result["stages"]["descend"]["error_vertical_mm"] = _err_vert * 1000.0
+        result["stages"]["descend"]["error_lateral_mm"] = _err_lat * 1000.0
+        _over_vert = _err_vert > DESCEND_ABORT_M
+        _over_lat = _err_lat > DESCEND_LATERAL_ABORT_M
+        if _keep_fallback or (not contacted and (_over_vert or _over_lat)):
             # 两种"没到位"要分开说，不然会把人带偏（实测被带偏过一整轮）：
             #   求解器一支都没收（keep_fallback）→ **它一步没动**，是"从这儿够不太到"，
             #   跟碰撞无关；报"被顶住了"会让人去查碰撞，方向全错。
@@ -1720,10 +1973,11 @@ class Pipeline:
                     % ((down["error_m"] or 0.0) * 1000, DESCEND_ABORT_M * 1000))
             else:
                 result["problems"].append(
-                    "下爪没走到位（爪尖差 %.1f mm，判据 %.0f mm）：解出来了、也走了，"
-                    "但停在半路——多半是被别的东西挡住了（越不过去挤过去会把物体推走）。"
-                    "没有合爪，这一轮作废。"
-                    % ((down["error_m"] or 0.0) * 1000, DESCEND_ABORT_M * 1000))
+                    "下爪没走到位（爪尖 3D 差 %.1f mm：竖直 %.1f mm / 横向 %.1f mm；"
+                    "判据 竖直 ≤ %.0f mm、横向 ≤ %.0f mm）：解出来了、也走了，但停在半路——"
+                    "越不过去挤过去会把物体推走，所以没有合爪。"
+                    % ((down["error_m"] or 0.0) * 1000, _err_vert * 1000, _err_lat * 1000,
+                       DESCEND_ABORT_M * 1000, DESCEND_LATERAL_ABORT_M * 1000))
             return result
 
         # ---- 5.5 横向校正已删 ----
@@ -1736,6 +1990,18 @@ class Pipeline:
         result["stages"]["descend"]["joints_deg"] = [
             round(v, 2) for v in self.client.state()["joints_deg"]]
 
+        # ---- 5.4 下爪到位后直接合爪（2026-12-03 17:06 A 方案）----
+        # 原来 clear_m < MIN_TIP_CLEARANCE_M（5 mm）会沿法向抬到 7 mm，现场看到
+        # “下到位 → 上移 → 合爪”；用户确认这是多余动作，去掉抬回，直接在实到位置合爪。
+        # 仍记录实到离面高度；只有低于承托面时告警，不阻止合爪。
+        plane_point = np.asarray(look["plane"]["point"], dtype=float)
+        clear_m = float((np.asarray(self.client.state()["tip"], dtype=float) - plane_point)
+                        @ plane_normal)
+        result["stages"]["descend"]["clearance_before_guard_mm"] = clear_m * 1000
+        if clear_m < 0.0:
+            log.warning("爪尖已低于拟合承托面 %.1f mm（A 方案不抬回，直接合爪）",
+                        clear_m * 1000)
+
         _mark("descend")
 
         # ---- 6. 合爪：远段大步、接近接触后小步逼近，顶住之后按实测开口加压捏住 ----
@@ -1747,18 +2013,57 @@ class Pipeline:
         steps = []
         contact = None
         previous = None
+        close_t0 = time.monotonic()
+        coarse_s = fine_s = 0.0
+        retry_left = 1
+        # 合爪前先确认夹爪真的停在张开位：下爪那段刚发过"张开"，指头可能还在路上，
+        # 这时候发合爪命令，读数还在往张开位走（实测 44.1 → 99.3 mm），第一条命令
+        # 会被这段余程骗过去。等它停稳再合，第一条命令才真的作用在指头上。
+        open_at_start = None
+        try:
+            open_at_start = float(self.client.state()["gripper_m"])
+            self.client.gripper_settle(open_at_start, timeout_s=3.0)
+            open_at_start = float(self.client.state()["gripper_m"])
+        except Exception as error:                     # noqa: BLE001 —— 等不到就照常往下走
+            open_at_start = None
+            result["problems"].append("合爪前等张开位停住没成（%s: %s），照常继续"
+                                      % (type(error).__name__, error))
         for opening in CLOSE_COARSE_OPENINGS_M:
+            step_t0 = time.monotonic()
             actual = self.client.gripper(opening)
-            steps.append({"commanded_mm": opening * 1000, "actual_mm": actual * 1000})
+            # 指头一动没动、还贴在刚开始的张开位：不是被顶住，是这条命令没被执行
+            # （实测新启动后第一条合爪命令会被吞：同一条命令再发一次就落到 44.1 mm）。
+            if (retry_left > 0 and open_at_start is not None
+                    and actual >= open_at_start - CLOSE_STARTED_TOL_M):
+                retry_left -= 1
+                log.info("合爪：第一条命令下去指头没动（仍在 %.1f mm），重发一次",
+                         actual * 1000)
+                actual = self.client.gripper(opening)
+            step_s = time.monotonic() - step_t0
+            coarse_s += step_s
+            steps.append({"commanded_mm": opening * 1000, "actual_mm": actual * 1000,
+                          "s": round(step_s, 2)})
             previous = actual
+            # 位置控制的夹爪合不到命令位 = 被物体顶住，一步就能判定，不必等 6 秒超时
+            # （原来 42.5 / 42 那两步各耗满 6 秒，合爪 12.8 秒里有 12 秒是这么空等的）。
+            # 但要先确认指头确实从张开位闭合过，否则是命令没生效，不能当成接触。
+            if (open_at_start is not None
+                    and actual - opening > CLOSE_BLOCKED_TOL_M
+                    and actual < open_at_start - CLOSE_STARTED_TOL_M):
+                contact = steps[-1]                    # 没合到命令位 = 被物体顶住
+                break
         opening = CLOSE_COARSE_OPENINGS_M[-1]
         while opening > CLOSE_FINE_LIMIT_M and contact is None:
             opening -= CLOSE_FINE_STEP_M
             # may_be_blocked：细步就是逼近接触的，**越接近动得越少**——最后那一步实测
             # 只动了 0.17 mm，低于"动过"的门槛（0.2 mm），于是判据永远不成立、耗满
             # 6 秒超时。合爪 9.6 秒里这一个坑占了 6 秒。
+            step_t0 = time.monotonic()
             actual = self.client.gripper(opening, may_be_blocked=True)
-            steps.append({"commanded_mm": opening * 1000, "actual_mm": actual * 1000})
+            step_s = time.monotonic() - step_t0
+            fine_s += step_s
+            steps.append({"commanded_mm": opening * 1000, "actual_mm": actual * 1000,
+                          "s": round(step_s, 2)})
             if previous is not None and actual >= previous - CLOSE_BLOCKED_TOL_M:
                 contact = steps[-1]
             else:
@@ -1781,20 +2086,18 @@ class Pipeline:
         else:
             held_width_mm = 2.0 * float(min(target["half_size"][0],
                                             target["half_size"][1])) * 1000.0
-        # 开口比"测得的物体宽度"宽出一截时，**不立刻判死**：这个宽度是视觉估的
-        # （检测框四角打到承托面上量闭合方向跨度，圆物/斜放物会偏小），实测出现过
-        # 真夹住了却被判成"宽出 6.6 mm 没夹到"整轮作废（2026-11-19 16:46 那轮：
-        # 命令 44/42.5/42 mm，指头停在 51.1 mm，胡萝卜测得 44.5 mm）。
-        # 改成先做**挤压验证**：继续按 CLOSE_SQUEEZE_N 往里压，指间要是空的，指头
-        # 会跟着命令继续往里走；真夹着东西就会顶住不动。走完再看落点决定。
+        # 开口比"测得的物体宽度"宽出一截时只记一笔，不据此判死：这个宽度是视觉估的，
+        # 圆物/斜放会偏小（2026-11-19 16:46 胡萝卜测得 44.5、真夹在 51.1；
+        # 方块倾 11.3° 时真实 46.6、名义 40）。空不空只看最终开口，见合爪末尾。
         suspect_gap_mm = None
         if contact is not None and contact["actual_mm"] - held_width_mm > CLOSE_CONTACT_MAX_GAP_MM:
             suspect_gap_mm = contact["actual_mm"] - held_width_mm
             result["problems"].append(
                 "夹爪在 %.1f mm 就被顶住了，比测得物体宽度 %.0f mm 宽出 %.1f mm——"
-                "可能是没夹到（指头骑在边上），也可能是宽度估小了（圆物/斜放常见）。"
-                "先挤压验证：指头若还能往里走就是空夹，顶住不动就是真夹住了。"
-                % (contact["actual_mm"], held_width_mm, suspect_gap_mm))
+                "可能是真夹住但宽度估小了（圆物/斜放常见），也可能是指头骑在边上。"
+                "判空只看最终开口：低于 %.0f mm 才算空夹。"
+                % (contact["actual_mm"], held_width_mm, suspect_gap_mm,
+                   CLOSE_EMPTY_OPENING_MM))
         # 顶住之后加压捏住：命令 = **当前实际开口 − 干涉量**，反复压到指头真落在物体上。
         #
         # 为什么盯"实际"而不是把命令往下数：接触可能是在离物体还有几毫米的地方顶住的
@@ -1805,6 +2108,7 @@ class Pipeline:
         # 1.2 N，一路拿得住。所以每次按实测值重压；指头落到位的那一轮，力自然就是
         # kp × 干涉量。压不动就说明指间是空的，rounds 用完了就如实记下来。
         interference_mm = CLOSE_SQUEEZE_N / GRIPPER_KP * 1000.0
+        squeeze_s = settle_s = 0.0
         for _ in range(SQUEEZE_ROUNDS):
             if contact is None:
                 break
@@ -1813,35 +2117,40 @@ class Pipeline:
                 break                                # 已经压到位，不用再压
             command_mm = settled_mm - interference_mm
             # may_be_blocked：这几步就是要压在方块上，指头被顶住不动是正常的
+            step_t0 = time.monotonic()
             actual = self.client.gripper(command_mm / 1000.0, may_be_blocked=True)
-            steps.append({"commanded_mm": command_mm, "actual_mm": actual * 1000})
+            squeeze_s += time.monotonic() - step_t0
+            steps.append({"commanded_mm": command_mm, "actual_mm": actual * 1000,
+                          "s": round(time.monotonic() - step_t0, 2)})
         # 压完之后再等一次"真的不动了"，然后才允许抬起：合爪没闭拢就走抬起，指头会在
         # 抬起途中才夹到方块，夹到那一下随即滑脱（现场症状：下爪时夹具没闭拢、边抬边闭）。
         # 等停之后读数才是稳的，捏力也才估得准。
         if contact is not None:
+            settle_t0 = time.monotonic()
             settled_mm = self.client.gripper_settle(steps[-1]["commanded_mm"] / 1000.0)
+            settle_s = time.monotonic() - settle_t0
             steps.append({"commanded_mm": steps[-1]["commanded_mm"],
                           "actual_mm": settled_mm * 1000, "settled": True})
-        # 挤压验证（只在上面的"宽出一截"分支才需要）：真夹住 → 指头不会再往里走；
-        # 空夹 → 指头会跟着挤压命令继续闭合。判据取 2 mm（指头每步 0.5 mm，2 mm 已是
-        # 连走四步还不停，纯伺服滞后不会这样）。
-        if suspect_gap_mm is not None and contact is not None:
-            dropped_mm = contact["actual_mm"] - steps[-1]["actual_mm"]
-            if dropped_mm > 2.0:
-                result["problems"].append(
-                    "挤压验证：指头又往里走了 %.1f mm（%.1f → %.1f mm）——指间是空的，"
-                    "这一轮没夹到物体，不抬空手。"
-                    % (dropped_mm, contact["actual_mm"], steps[-1]["actual_mm"]))
-                result["stages"]["close"] = {
-                    "steps": steps, "contact": contact,
-                    "final_opening_mm": steps[-1]["actual_mm"],
-                    "contact_wider_than_object_mm": suspect_gap_mm,
-                    "squeeze_dropped_mm": dropped_mm,
-                    "empty": True}
-                return result
+        # 判空只看最终开口（2026-12-04 起）：夹着物体时开口至少是物体宽度，不会小于
+        # 2 cm；反过来合到 2 cm 以下就说明指间是空的。上一版"挤压位移 >2 mm 判空"在
+        # 48.2 → 46.2 mm 这种真夹住的轮次会误判（位移恰好 2.0，浮点后是 2.000000000000007）。
+        final_mm = steps[-1]["actual_mm"] if steps else 0.0
+        if final_mm < CLOSE_EMPTY_OPENING_MM:
             result["problems"].append(
-                "挤压验证：指头没有再往里走（只差 %.1f mm），判定真夹住了，继续抬起。"
-                % dropped_mm)
+                "夹爪闭合到 %.1f mm（低于 %.0f mm），指间是空的，"
+                "这一轮没夹到物体，不抬空手。"
+                % (final_mm, CLOSE_EMPTY_OPENING_MM))
+            result["stages"]["close"] = {
+                "steps": steps, "contact": contact,
+                "final_opening_mm": final_mm,
+                "contact_wider_than_object_mm": suspect_gap_mm,
+                "timing_s": {"coarse": round(coarse_s, 2),
+                             "fine": round(fine_s, 2),
+                             "squeeze": round(squeeze_s, 2),
+                             "settle": round(settle_s, 2),
+                             "total": round(time.monotonic() - close_t0, 2)},
+                "empty": True}
+            return result
 
         # 捏力按最后一次"实际 − 命令"估（kp × 干涉量，两指合计；顶住时位置伺服的力就是它）。
         # 实测 0.34 N 抬不起方块、1.68 N 抬得起——这个数直接决定拿不拿得住，
@@ -1849,6 +2158,15 @@ class Pipeline:
         pinch_n = GRIPPER_KP * max(0.0, steps[-1]["actual_mm"] - steps[-1]["commanded_mm"]) / 1000.0
         result["stages"]["close"] = {"steps": steps, "contact": contact,
                                      "final_opening_mm": steps[-1]["actual_mm"],
+                                     # 合爪各段耗时：粗步/细步/加压/等稳分别是多少。
+                                     # 这一段以前 12.8 s 里 12 s 是两次 6 秒超时空等
+                                     # （粗步被顶住、moved 永远为假），现在粗步也带
+                                     # may_be_blocked，正常情况下应该 3–6 s。
+                                     "timing_s": {"coarse": round(coarse_s, 2),
+                                                  "fine": round(fine_s, 2),
+                                                  "squeeze": round(squeeze_s, 2),
+                                                  "settle": round(settle_s, 2),
+                                                  "total": round(time.monotonic() - close_t0, 2)},
                                      "pinch_n": pinch_n,
                                      # 接触时开口比物体宽度大出多少：大了就是根本没贴上物体
                                      # （坡度 0° 那轮差 4.9 mm，抬到半路掉了）
@@ -2020,18 +2338,71 @@ class Pipeline:
         path.write_text(json.dumps(data, ensure_ascii=False, indent=2, default=_json_default),
                         encoding="utf-8")
 
-    def _write_run_artifacts(self, result: dict) -> None:
-        """写本轮的可复核证据：**只落结果 JSON**。
+    def _look_record(self, look: dict) -> dict:
+        """把某一"眼"的基座系几何单独整理成一份，便于和批次帧对上。"""
+        try:
+            return {
+                "request_id": look.get("request_id"),
+                "bbox": [float(v) for v in look["obb"]["bbox"]],
+                "camera_base": np.round(np.asarray(look["camera_base"], dtype=float), 6).tolist(),
+                "top_point_m": np.round(np.asarray(look["top_point"], dtype=float), 6).tolist(),
+                "plane": {"point": np.round(np.asarray(look["plane"]["point"],
+                                                    dtype=float), 6).tolist(),
+                          "normal": np.round(np.asarray(look["plane"]["normal"],
+                                                       dtype=float), 6).tolist()},
+                "long_axis": np.round(np.asarray(look["long_axis"], dtype=float), 6).tolist(),
+                "closing": np.round(np.asarray(look["closing"], dtype=float), 6).tolist(),
+                "footprint_width_mm": look.get("footprint_width"),
+                "report": look.get("report"),
+            }
+        except Exception as error:                 # noqa: BLE001 —— 记录失败不影响抓取
+            return {"error": "%s: %s" % (type(error).__name__, error)}
 
-        原始帧不在这儿落了：帧在视觉服务那边（它每次请求都有自己的留档目录，
-        原图、深度、结果都在 `log_dir` 下）。技能这边 `out_dir` 只放这一轮的
-        state / 视觉诊断 / result，用于复盘"我们看到了什么、怎么决策的"。
+    def _write_run_artifacts(self, result: dict) -> None:
+        """写本轮的可复核证据：固定的最新三份 + 一份按时间留存的 run 目录。
+
+        原始帧不在这儿落了：帧在视觉服务那边（批量观察的图/深度/框/选中结果在
+        `batches/<时间>-<id>/`，单次观察在 `logs/<request_id>/`）。技能这边
+        `runs/<时间>-<id>/` 放这一轮的 state / 视觉诊断 / result / 批次摘要，
+        用于复盘"我们看到了什么、选了哪张、怎么决策的"。
         """
         if self.out_dir is None:
             return
         self._write_json("request_state.json", self._capture.get("state", {}))
         self._write_json("detector.json", self._capture.get("detector") or {})
         self._write_json("result.json", result)
+        try:
+            run_dir = getattr(self, "_run_dir", None)
+            if run_dir is None:
+                started = self._run_started or time.time()
+                stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(started))
+                run_dir = self.out_dir / "runs" / ("%s-%09d"
+                                                   % (stamp, time.time_ns() % 1_000_000_000))
+                self._run_dir = run_dir
+            run_dir.mkdir(parents=True, exist_ok=True)
+            for name in ("request_state.json", "detector.json", "result.json"):
+                (run_dir / name).write_text((self.out_dir / name).read_text(encoding="utf-8"),
+                                            encoding="utf-8")
+            stages = result.get("stages") or {}
+            summary = {
+                "look_batch": stages.get("look_batch"),
+                "look_reaim_plan": stages.get("look_reaim_plan"),
+                "look_reaim": stages.get("look_reaim"),
+                "observe_scan": stages.get("observe_scan"),
+                "look": stages.get("look"),
+                "photo": stages.get("photo"),
+                "plan": stages.get("plan"),
+                "reach": stages.get("reach"),
+                "plan_retry": stages.get("plan_retry"),
+                "failure_kind": result.get("failure_kind"),
+                "problems": result.get("problems"),
+            }
+            (run_dir / "batch.json").write_text(
+                json.dumps(summary, ensure_ascii=False, indent=2, default=_json_default),
+                encoding="utf-8")
+            log.info("本轮现场留存：%s", run_dir)
+        except Exception as error:                 # noqa: BLE001 —— 留存失败不影响抓取
+            log.warning("本轮现场留存失败：%s: %s", type(error).__name__, error)
 
     def _mark_stage(self, name: str) -> None:
         """打一个阶段时间点（"一轮的时间去哪了"看这个）。"""
@@ -2042,6 +2413,21 @@ class Pipeline:
         elapsed = time.monotonic() - self._t0
         self._timings.append((name, round(elapsed, 2)))
         print("  [阶段] %-16s 累计 %6.1f s" % (name, elapsed), flush=True)
+
+def _state_snapshot(state: dict) -> dict:
+    """`client.state()` 里的 numpy 数组转成可落盘的普通类型；键原样保留。"""
+    record = {}
+    for key, value in (state or {}).items():
+        if isinstance(value, np.ndarray):
+            record[key] = np.round(value, 6).tolist()
+        elif isinstance(value, np.bool_):
+            record[key] = bool(value)
+        elif isinstance(value, (np.floating, np.integer)):
+            record[key] = value.item()
+        else:
+            record[key] = value
+    return record
+
 
 def _json_default(value):
     if isinstance(value, np.ndarray):

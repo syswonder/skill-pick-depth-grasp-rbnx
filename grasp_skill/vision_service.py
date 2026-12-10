@@ -296,11 +296,13 @@ class VisionClient:
 
     # ---------- 批量：capture 钉帧 + locate_batch 一次问多图 ----------
 
-    def capture(self, label: str = "") -> str:
-        """把"此刻最新的那一帧"钉在服务内存里，回 snapshot_id（批量测量用）。
+    def capture(self, label: str = "") -> dict:
+        """把"此刻最新的那一帧"钉在服务内存里，回这一帧的现场（批量测量用）。
 
         只是钉帧，不做检测也不花 VLM token；帧留在服务端（最多 16 帧，FIFO）。
-        失败抛 VisionError（kind 语义同 locate）。
+        返回 `{"snapshot_id", "frame_id", "captured_at", "label"}`：`captured_at`
+        是服务进程的 monotonic（与技能同一台机器时可和技能侧时间对照，用来查
+        "拍这一帧的时候臂是不是还在动"）。失败抛 VisionError（kind 语义同 locate）。
         """
         import grpc
         import grasp_geometry_pb2 as geometry_pb
@@ -325,7 +327,10 @@ class VisionClient:
         snapshot_id = str(response.snapshot_id or "").strip()
         if not snapshot_id:
             raise VisionError("钉帧失败：服务没给 snapshot_id", kind="server")
-        return snapshot_id
+        return {"snapshot_id": snapshot_id,
+                "frame_id": str(getattr(response, "frame_id", "") or ""),
+                "captured_at": str(getattr(response, "captured_at", "") or ""),
+                "label": str(label or "")}
 
     def locate_batch(self, target: str = "", snapshot_ids=None, max_images: int = 0) -> dict:
         """多帧一次问 VLM（自动重试传输类失败）；语义同 `_locate_batch_once`。"""
@@ -374,6 +379,9 @@ class VisionClient:
             payload = {}
         if not response.success:
             message = str(response.message or "").strip() or "这批观察位都没有看清目标"
+            batch_dir = str(payload.get("batch_dir") or "")
+            if batch_dir:
+                message = "%s（现场：%s）" % (message, batch_dir)
             raise VisionError(f"这一批没量出来：{message}", kind="measurement")
         missing = [key for key in REQUIRED_RESULT_KEYS if key not in payload]
         if missing:

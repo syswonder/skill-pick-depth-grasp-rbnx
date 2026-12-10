@@ -116,6 +116,41 @@ def plan_reach(calib, plan, tilt_limit_deg: float = 0.0,
     return result
 
 
+
+# ---- 够不着就把目标拉回可达点 ----
+# 为什么要它：目标点在最远工作区边缘时，数值 IK 收敛到边界解、残差 15 mm 左右，
+# 而悬停判据是 18 mm——差一点点就一步不走，整轮 pick 直接失败（实测 0.591 m 处
+# 残差 15 mm，臂其实已经伸到极限）。把目标沿"命令点→解出的爪尖"方向缩回到可达点，
+# 再解一次，就能以"略微收回来"的悬停继续下爪——物体仍在爪下，不改变抓取几何。
+REACH_CLAMP_M = 0.002
+REACH_CLAMP_MAX_PULL_M = 0.08
+REACH_CLAMP_ITERS = 4
+
+
+def clamp_reachable(calib, target_tip, rotation, n_starts: int = 12, solve_kwargs=None):
+    """把目标收到 IK 真能到的位置；能到就原样返回。"""
+    solve_kwargs = dict(solve_kwargs or {})
+    command = np.asarray(target_tip, dtype=float).copy()
+    pulled = 0.0
+    solved = None
+    for _ in range(REACH_CLAMP_ITERS):
+        solved = calib.solve(command, rotation, n_starts=n_starts, **solve_kwargs)
+        err = float(solved.get("position_error_m") or 0.0)
+        if solved.get("ok", False) and err <= REACH_CLAMP_M:
+            break
+        tip = np.asarray(solved.get("tip") or [], dtype=float)
+        if tip.size != 3:
+            break
+        step = command - tip
+        norm = float(np.linalg.norm(step))
+        if norm < 1e-6 or pulled >= REACH_CLAMP_MAX_PULL_M:
+            break
+        adjust = min(norm, max(err, REACH_CLAMP_M))
+        command = command - step / norm * adjust
+        pulled += adjust
+    return command, pulled, solved
+
+
 def move_tip(calib, move, target_tip, rotation, rounds: int = 3,
              tolerance_m: float = MOVE_TOLERANCE_M, n_starts: int = 12,
              max_joint_move_deg: float | None = None,
@@ -138,7 +173,8 @@ def move_tip(calib, move, target_tip, rotation, rounds: int = 3,
     Returns:
         {"ok", "rounds", "error_m", "history", "solved", "joints_deg"}。
     """
-    target = np.asarray(target_tip, dtype=float)
+    requested = np.asarray(target_tip, dtype=float)
+    target = requested.copy()
     command = target.copy()
     history = []
     solved = None
@@ -147,6 +183,10 @@ def move_tip(calib, move, target_tip, rotation, rounds: int = 3,
         solve_kwargs["max_joint_move_deg"] = max_joint_move_deg
     if settled_m is not None:
         solve_kwargs["settled_m"] = settled_m
+    target, clamped_m, _pre = clamp_reachable(calib, target, rotation,
+                                             n_starts=n_starts, solve_kwargs=solve_kwargs)
+    if clamped_m > REACH_CLAMP_M:
+        command = target.copy()
     for round_index in range(max(1, rounds)):
         solved = calib.solve(command, rotation, n_starts=n_starts, **solve_kwargs)
         solve_debug = getattr(calib, "last_solve_debug", None)
@@ -169,8 +209,128 @@ def move_tip(calib, move, target_tip, rotation, rounds: int = 3,
         if distance <= tolerance_m:
             break
         command = command + error          # 把残差补到下一次的目标上
-    return {"ok": distance <= tolerance_m, "rounds": len(history), "error_m": distance,
-            "history": history, "solved": solved, "joints_deg": history[-1]["joints_deg"]}
+    out = {"ok": distance <= tolerance_m, "rounds": len(history), "error_m": distance,
+           "history": history, "solved": solved, "joints_deg": history[-1]["joints_deg"],
+           "requested_tip_m": requested.tolist(), "target_tip_m": target.tolist(),
+           "reach_clamped_m": float(np.linalg.norm(requested - target))}
+    return out
+
+
+# ---- 接触即停（下爪最后一段） ----
+# 为什么要它：这条臂是纯位置伺服——没有力传感器、没有力矩反馈。只要目标点比真实
+# 承托面低（面拟合偏、TCP 长度偏、下爪残差朝下），伺服就会一直"努力"到那个点，
+# 现场看到的就是指头重重顶在台面上。角速度/位移判据都治不了这个，必须让"顶住了"
+# 变成一次可观测的事件。
+#
+# 观测方式：把最后一段拆成 2 mm 的小步，每一步都读回实到爪尖。正常情况下 2 mm 的
+# 指令能走到 1 mm 以内；一旦指头压在面上，**指令走不动**——命令点与实到点的差会跳到
+# 毫米级，而且方向明确是"没顶下去"（沿下降方向的分量为正）。这就是接触信号。
+CONTACT_STEP_M = 0.002          # 接触探测段每步下降多少
+CONTACT_COARSE_GAP_M = 0.010    # 最后这 10 mm 改成小步（5 × 2 mm，约 3–4 秒）
+CONTACT_TRACK_ERR_M = 0.0025    # 跟随误差超过它（且是"没顶下去"方向）就算接触
+CONTACT_MIN_STEPS = 4
+# 粗定位那一步（走到"目标上方 10 mm"）**不要求 2 mm 级到位**：位置伺服的静摩擦
+# 稳态偏差实测 2–3 mm，按 move_tip 的 2 mm 判据经常判"没走到"，于是整段小步下降被
+# 跳过、爪子停在离物体 2 cm 的空中就合爪——现场表现是"下到一半不抓"。粗段只当"送到
+# 大致位置"，差 6 mm 以内都继续小步下降。
+CONTACT_COARSE_TOLERANCE_M = 0.006
+# 小步阶段的"算到位"判据：下爪那一段默认放到 7–14 mm（开口/物体宽算出来的），
+# 拿来走 2 mm 的小步太松——IK 会接受"关节绕一大圈但终点差不多"的解。小步一律收紧到 1 mm。
+CONTACT_STEP_SETTLED_M = 0.001
+
+
+def descend_contact(calib, move, target_tip, rotation, direction,
+                    step_m: float = CONTACT_STEP_M,
+                    coarse_gap_m: float = CONTACT_COARSE_GAP_M,
+                    track_err_m: float = CONTACT_TRACK_ERR_M,
+                    step_settled_m: float = CONTACT_STEP_SETTLED_M,
+                    n_starts: int = 8, **solve_kwargs) -> dict:
+    """最后 coarse_gap_m 用小步下降，一顶住就停在原地（不继续压）。
+
+    Args:
+        direction: 下降方向（单位向量，从悬停指向承托面，一般就是 −平面法向）。
+        其余同 move_tip。
+
+    Returns:
+        与 move_tip 同形（ok/rounds/error_m/history/solved/joints_deg），另加
+        `contact = {"detected", "step", "track_mm", "along_mm", "tip_m"}` 与 `steps`。
+        接触时 `ok=True`（停在面上是**成功**，不是没走到位）。
+    """
+    target = np.asarray(target_tip, dtype=float)
+    down = np.asarray(direction, dtype=float)
+    norm = float(np.linalg.norm(down))
+    down = down / norm if norm > 1e-9 else np.array([0.0, 0.0, -1.0])
+    gap = float(min(coarse_gap_m, np.linalg.norm(target))) if coarse_gap_m > 0 else 0.0
+    pre = target - down * gap
+    history = []
+    coarse = move_tip(calib, move, pre, rotation, rounds=2, n_starts=n_starts, **solve_kwargs)
+    history.extend(coarse.get("history") or [])
+    coarse_err = float(coarse.get("error_m") or 0.0)
+    if coarse_err > max(CONTACT_COARSE_TOLERANCE_M, 1e-6):
+        # 粗定位差得太多（>6 mm）：多半真够不着，或一开始就撞着别的东西。交给上层判。
+        return {"ok": False, "contact": {"detected": False}, "rounds": len(history),
+                "error_m": coarse.get("error_m"), "history": history,
+                "solved": coarse.get("solved"), "joints_deg": coarse.get("joints_deg"),
+                "why": coarse.get("why"), "steps": []}
+    n_steps = max(CONTACT_MIN_STEPS, int(round(gap / max(step_m, 1e-4))))
+    step_kwargs = dict(solve_kwargs)
+    if step_kwargs.get("settled_m") is not None:
+        step_kwargs["settled_m"] = min(float(step_kwargs["settled_m"]), float(step_settled_m))
+    solved = coarse.get("solved")
+    joints_deg = coarse.get("joints_deg")
+    achieved = np.asarray((coarse.get("history") or [{}])[-1].get("achieved_tip_m") or pre, dtype=float)
+    # 2026-12-03：粗段已经到“可达的最终高度”时，不再下探细步。
+    # 现场：规划 z=-0.1568，粗段停在 -0.1456（差 11 mm，settle=18.5 mm），
+    # 细步 IK 解不到，clamp_reachable 把目标夹回悬停，臂抬 116 mm 后才被当成接触。
+    # 既然实到高度已在容差内，就把它当作到位，直接在实到高度合爪。
+    settle = float(solve_kwargs.get("settled_m") or 0.0)
+    if settle > 0.0:
+        coarse_to_target = float(np.linalg.norm(target - achieved))
+        if coarse_to_target <= settle:
+            contact = {"detected": True, "step": 0,
+                       "track_mm": coarse_to_target * 1000,
+                       "along_mm": float((target - achieved) @ down) * 1000,
+                       "tip_m": np.round(achieved, 5).tolist(),
+                       "reason": "within_settled"}
+            return {"ok": True, "contact": contact, "rounds": len(history),
+                    "error_m": coarse_to_target, "history": history,
+                    "solved": solved, "joints_deg": joints_deg, "steps": [],
+                    "descended_mm": float((achieved - pre) @ down) * 1000,
+                    "planned_descent_mm": gap * 1000}
+    contact = {"detected": False}
+    steps = []
+    previous = achieved.copy()
+    for i in range(1, n_steps + 1):
+        want = pre + down * min(i * step_m, gap)
+        step = move_tip(calib, move, want, rotation, rounds=1, n_starts=n_starts, **step_kwargs)
+        history.extend(step.get("history") or [])
+        if step.get("solved"):
+            solved = step["solved"]
+        if step.get("joints_deg") is not None:
+            joints_deg = step["joints_deg"]
+            achieved = np.asarray(calib.tip(calib.flange(np.asarray(joints_deg, dtype=float))),
+                                  dtype=float)
+        track = float(np.linalg.norm(want - achieved))
+        along = float((want - achieved) @ down)      # >0：实到比命令高 = 没顶下去
+        moved = float(np.linalg.norm(achieved - previous))   # 这一步真的动了多少
+        previous = achieved.copy()
+        steps.append({"step": i, "target_tip_m": np.round(want, 5).tolist(),
+                      "achieved_tip_m": np.round(achieved, 5).tolist(),
+                      "track_mm": track * 1000, "along_mm": along * 1000,
+                      "moved_mm": moved * 1000, "ok": bool(step.get("ok"))})
+        # 判"顶住"看的是**这一步根本没动**，而不是"命令点和实到点差多少"：目标点本身
+        # 够不着时 IK 残差就能有十几毫米，按差值判会把"臂伸到极限但还在往前走"误判成
+        # 接触（实测误判导致在离面 2 cm 处停住）。
+        if moved < 0.6 * step_m and along > 0.0:
+            contact = {"detected": True, "step": i, "track_mm": track * 1000,
+                       "along_mm": along * 1000, "tip_m": np.round(achieved, 5).tolist()}
+            break
+    final = np.asarray(achieved, dtype=float)
+    error = float(np.linalg.norm(target - final))
+    return {"ok": True, "contact": contact, "rounds": len(history), "error_m": error,
+            "history": history, "solved": solved, "joints_deg": joints_deg,
+            "steps": steps, "descended_mm": float((final - pre) @ down) * 1000,
+            "planned_descent_mm": gap * 1000}
 
 
 def _tilted_approach(plan, tilt_deg: float, sign: int = 1) -> np.ndarray:
