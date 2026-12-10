@@ -161,12 +161,10 @@ MIN_TIP_CLEARANCE_M = 0.005
 CLEARANCE_BACKOFF_M = 0.007
 
 
-# ---- 接触即停（下爪最后一段） ----
-# 位置伺服没有力反馈：只要目标点比真实承托面低（面拟合偏 / TCP 长度偏 / 下爪残差
-# 朝下），臂就会一路"努力"到那个点——现场看到的就是指头重重顶在台面上。算准一点只能
-# 减少概率，治不了根；得让"顶住了"变成一次可观测的事件：最后 10 mm 拆成 2 mm 小步，
-# 每步读回实到爪尖，指令走不动（跟随误差跳起来、且方向是"没顶下去"）就停。
-# 关掉它（ROBONIX_GRASP_CONTACT_STOP=0）退回原来"一次走到目标点"，用来做 A/B 对照。
+# ---- 下爪最后一段（到达接近点就合爪） ----
+# 粗段走到计划抓取点上方 CONTACT_COARSE_GAP_MM 的接近点就是终点：到达即合爪
+# （见 motion.descend_to_approach）。关掉它（ROBONIX_GRASP_CONTACT_STOP=0）就退回
+# "一次走到计划抓取点"，用来做 A/B 对照。
 def _env_bool(name: str, default: bool) -> bool:
     raw = (os.environ.get(name) or "").strip().lower()
     if not raw:
@@ -174,10 +172,10 @@ def _env_bool(name: str, default: bool) -> bool:
     return raw not in ("0", "false", "off", "no")
 
 
-CONTACT_STOP_ENABLED = _env_bool("ROBONIX_GRASP_CONTACT_STOP", True)
-CONTACT_STEP_MM = float(os.environ.get("ROBONIX_GRASP_CONTACT_STEP_MM") or 2.0)
-CONTACT_TRACK_ERR_MM = float(os.environ.get("ROBONIX_GRASP_CONTACT_ERR_MM") or 2.5)
-CONTACT_COARSE_GAP_MM = float(os.environ.get("ROBONIX_GRASP_CONTACT_GAP_MM") or 10.0)
+# 环境变量名是历史遗留（原来叫"接触即停"）；现在它开关的是"停在接近点合爪"。
+APPROACH_STOP_ENABLED = _env_bool("ROBONIX_GRASP_CONTACT_STOP", True)
+CONTACT_COARSE_GAP_MM = float(os.environ.get("ROBONIX_GRASP_CONTACT_GAP_MM")
+                              or motion.CONTACT_COARSE_GAP_M * 1000.0)
 # 接触发生在离拟合面这么高（米）以上，就不是"贴到面上"，而是撞到了别的东西。
 CONTACT_MAX_CLEARANCE_M = 0.030
 # 合爪时"顶住"的开口比物体宽出这么多，只记一条"可疑"（多半是宽度估小了，或指头骑边）——
@@ -1484,8 +1482,13 @@ class Pipeline:
                      len(views), "、".join(view["label"] for view in views))
         return views
 
-    def _walk_to_hover(self, hover_tip, look: dict) -> dict:
+    def _walk_to_hover(self, hover_tip, look: dict, grasp_tip=None) -> dict:
         """走到悬停位（物体上方 10 厘米），返回实到的关节角。
+
+        `grasp_tip` 是计划真正的抓取点（含 grasp.plan 的 GRASP_TIP_RAISE_M）：悬停的
+        加试要用它算下爪的接近点。**不要在这里另估一个**——漏掉抬升的那个估计点比实际
+        下爪深 10 mm，会把能下爪的悬停误拒。
+
 
         工具轴**严格垂直于承托面**（tilt_limit_deg=0）：悬停是下爪那一步的起点，
         也是抬起要回的坐标，姿势得跟抓取一致——放斜的悬停在下一步再转回来，就是
@@ -1507,29 +1510,23 @@ class Pipeline:
         # 站得住还不够：从这儿还得下得去。悬停解和抓取解落在**两支不同臂型**上时
         # （肘上/肘下那种差别），下爪要整条臂重排上百毫米——坡度 48.7° 且斜坡推到边
         # 的摆法下实测 J2 要转 96°、J6 109°，被关节移动闸挡住，那一轮就是"悬停到位、
-        # 下爪一步不走"。所以顺手把估计的抓取点也解一遍，解不下去就换个闭合方向重站。
-        estimated_grasp = None
-        rotation_est = None
-        object_height = float((np.asarray(look["top_point"], dtype=float)
-                               - np.asarray(look["plane"]["point"], dtype=float)) @ normal)
-        descent = grasp.solve_descent(max(object_height, 0.0),
-                                      float(self.calib.gripper["clamp_length_mm"]) / 1000.0)
-        if descent["ok"] and descent["height_m"] is not None:
-            estimated_grasp = np.asarray(look["top_point"], dtype=float) \
-                + (descent["height_m"] - object_height) * normal
-            rotation_est = grasp.rotation_from_axes(-normal, np.asarray(rough["closing"]))
-
+        # 下爪一步不走"。所以把计划的抓取点也按真正下爪那条路解一遍，解不下去就换个
+        # 闭合方向重站。
         def descends_from(solved) -> bool:
             """从这副悬停姿势出发，下爪那一步做不做得到。"""
-            if estimated_grasp is None or not hasattr(self.calib, "seed"):
-                return True                      # 估不出抓取点 / 真机那份没这道闸，不预判
+            if grasp_tip is None or not hasattr(self.calib, "seed"):
+                return True                      # 没有抓取点 / 没有 seed 的标定对象不预判
+            approach = motion.approach_tip(grasp_tip, -normal,
+                                           CONTACT_COARSE_GAP_MM / 1000.0)
             self.calib.seed(solved["joints_deg"])
-            down = self.calib.solve(estimated_grasp, rotation_est, n_starts=8,
-                                    max_joint_move_deg=DESCEND_MAX_JOINT_MOVE_DEG,
-                                settled_m=grasp.descend_settled_m(self.calib.gripper,
-                                                                  look.get("footprint_width")))
-            return float(down["position_error_m"]) <= grasp.descend_settled_m(
-                self.calib.gripper, look.get("footprint_width"))
+            # 判据必须和真正下爪那一段**同一套**：下爪走的是接近点，够不着时
+            # clamp_reachable 会先把目标收回来——只比 IK 残差会把"要收回"的姿势放过去。
+            check = motion.descent_feasible(
+                self.calib, approach, np.asarray(solved["rotation"], dtype=float),
+                settled_m=grasp.descend_settled_m(self.calib.gripper,
+                                                  look.get("footprint_width")),
+                max_joint_move_deg=DESCEND_MAX_JOINT_MOVE_DEG, n_starts=8)
+            return check["ok"]
 
         # n_starts=8：IK 换成"早认输 + 铺种子"之后，单次尝试放弃了早，预算得跟着涨——
         # 实测工作区 120 个目标，预算 3/4/8 分别到位 87/93/116 个，8 是拐点。
@@ -1550,16 +1547,22 @@ class Pipeline:
             if reach.get("validate_rejected"):
                 # 站得住、但"从这儿下不去"的候选被加试挡掉了，而且没有更好的。这不是
                 # "解不出来"，是**这个摆法下没有既能站住又能直落下去的姿态**：能站住的
-                # 那几支，下爪都要整条臂换臂型（超过关节移动闸的 70°）；能下爪的那支，
-                # 又站不到悬停点上。实测坡度 48.7° + 斜坡推到边时就是这样。
+                # 那几支，下爪要么整条臂换臂型（超过关节移动闸的 70°），要么接近点
+                # 够不着（可达性要收回 >6 mm）；能下爪的那支，又站不到悬停点上。
+                # 实测坡度 48.7° + 斜坡推到边时就是这样。
                 return {"ok": False, "failure_kind": "out_of_reach",
                         "why": "方块正上方 10 厘米处站着容易，但站住之后没法规规矩矩直落下去——"
-                               "站得住的几支臂型，下爪都要整条臂重新展开（要转 100° 以上，超过 70° 的"
-                               "关节移动闸）；能一步下的那支又到不了悬停点。多半是方块太靠外或坡太陡："
-                               "把斜坡往回拉一点、或把坡度调小点再试。"}
+                               "站得住的几支臂型，下爪要么要整条臂重新展开（超过 70° 的关节移动闸），"
+                               "要么接近点够不着（可达性要收回超过 6 mm）；能一步下的那支又到不了"
+                               "悬停点。多半是方块太靠外或坡太陡：把斜坡往回拉一点、或把坡度调小点再试。"}
             return {"ok": False, "failure_kind": "out_of_reach",
                     "why": reach.get("why", "")}
         target_rotation = np.asarray(reach["solved"]["rotation"], dtype=float)
+        # 从臂**现在真正所在的位置**解起：plan_reach 的加试会把种子留在某个候选悬停解
+        # 上，那不是臂当前的位置。2026-12-10 的现场：悬停按这个种子解出来时偏了 23 mm，
+        # 却按"收回后的点"报了 0.9 mm 到位，下爪时才暴露够不着。
+        if hasattr(self.calib, "seed"):
+            self.calib.seed(self.client.state()["joints_deg"])
         walked = motion.move_tip(self.calib, self.servo, rough["grasp_tip"],
                                  target_rotation,
                                  rounds=4, n_starts=8, tolerance_m=HOVER_TOLERANCE_M)
@@ -1835,7 +1838,7 @@ class Pipeline:
         _mark("plan")
 
         # ---- 4. 走到悬停位，把实到的关节角记下来（第 7 步抬回这里） ----
-        hover = self._walk_to_hover(hover_tip, look)
+        hover = self._walk_to_hover(hover_tip, look, plan["grasp_tip"])
         result["stages"]["hover"] = hover
         if not hover["ok"]:
             result["problems"].append("悬停这一步没走成：" + hover.get("why", ""))
@@ -1876,12 +1879,32 @@ class Pipeline:
         # 只做平移；倾角由悬停那一步的 HOVER_OBLIQUITY_DEG=35° 把关。
         if hover.get("actual_rotation") is not None:
             rotation = np.asarray(hover["actual_rotation"], dtype=float)
-        if CONTACT_STOP_ENABLED:
-            down = motion.descend_contact(
+        # 没有 seed 的标定对象（仿真/假臂）走不了下爪的关节移动闸，退回一次走到抓取点。
+        _approach_stop = APPROACH_STOP_ENABLED and hasattr(self.calib, "seed")
+        if _approach_stop:
+            # 悬停站到的位置才是下爪真正的起点：从这儿按**同一条**下爪判据再验一次。
+            # 悬停允许 18 mm 到位误差、也可能被可达性收回，所以规划时"从解出的悬停
+            # 能下爪"不等于"从实到的悬停能下爪"（2026-12-10：实到悬停偏了 23 mm，
+            # 下爪解不到，细步把目标收回悬停，臂抬 111 mm 后在悬停高度合爪夹空）。
+            _approach_tip = motion.approach_tip(
+                plan["grasp_tip"], -plane_normal, CONTACT_COARSE_GAP_MM / 1000.0)
+            _precheck = motion.descent_feasible(
+                self.calib, _approach_tip, rotation,
+                settled_m=descend_settled,
+                max_joint_move_deg=DESCEND_MAX_JOINT_MOVE_DEG, n_starts=8)
+            result["stages"]["descend_precheck"] = _precheck
+            if not _precheck["ok"]:
+                result["stage"] = "descend"     # 失败发生在下爪这一步，别报成 hover
+                result["failure_kind"] = "out_of_reach"
+                result["problems"].append(
+                    "悬停到位了，但从这儿下不到物体高度（解接近点残差 %.1f mm，"
+                    "可达性要收回 %.1f mm）：没有下爪、没有合爪，这一轮作废。"
+                    "让这个点够得着：把物体往臂这边挪一点，或者让狗站近一点。"
+                    % (_precheck["error_m"] * 1000, _precheck["pulled_m"] * 1000))
+                return result
+            down = motion.descend_to_approach(
                 self.calib, self.servo, plan["grasp_tip"], rotation,
                 direction=-np.asarray(plane_normal, dtype=float), n_starts=8,
-                step_m=CONTACT_STEP_MM / 1000.0,
-                track_err_m=CONTACT_TRACK_ERR_MM / 1000.0,
                 coarse_gap_m=CONTACT_COARSE_GAP_MM / 1000.0,
                 **descend_kwargs)
         else:
@@ -1895,7 +1918,10 @@ class Pipeline:
         rotation = np.asarray(self.calib.flange(state["joints_deg"])[:3, :3], dtype=float)
         tip_now = np.asarray(state["tip"], dtype=float)
         result["stages"]["descend"] = {
+            # error_mm 是粗段离**接近点**的误差；离计划抓取点还差多少看 tip_vs_plan_mm。
             "rounds": down["rounds"], "error_mm": (down["error_m"] or 0.0) * 1000,
+            "requested_error_mm": (down.get("requested_error_m") or 0.0) * 1000,
+            "reach_clamped_mm": (down.get("reach_clamped_m") or 0.0) * 1000,
             "settled_mm": descend_settled_mm,
             "tip_m": np.round(tip_now, 4).tolist(),
             "tip_height_planned_mm": plan["tip_height_m"] * 1000,
@@ -1920,27 +1946,20 @@ class Pipeline:
             # 这一刀每一轮的完整记录（目标/命令/实到的爪尖、每轮的 IK 误差与关节移动）。
             # move_tip 一直在记，只是之前没往结果里放。
             "history": down["history"],
-            # 接触即停的结果：detected/step/track_mm/along_mm/tip_m。steps 是每一小步的
-            # 命令点与实到点——"到底是在面上停的、还是半路撞到了别的"，看这张表就清楚。
+            # 到达信号（历史字段名 contact）：detected/track_mm/along_mm/tip_m/reason。
+            # steps 严格为空——2026-12-10 起不再有 2 mm 小步下探。
             "contact": down.get("contact"),
             "contact_steps": down.get("steps"),
         }
-        contact_info = down.get("contact") or {"detected": False}
-        contacted = bool(contact_info.get("detected"))
+        arrival_info = down.get("contact") or {"detected": False}   # 历史字段名，见 motion
+        arrived = bool(arrival_info.get("detected"))
         _keep_fallback = (descend_debug or {}).get("selected") == "keep_fallback"
-        if contacted and _keep_fallback:
-            log.info("下爪一步没动（keep_fallback）——把“接触”当够不着处理，不是碰到障碍")
-        elif contacted:
-            if contact_info.get("reason") == "within_settled":
-                log.info("下爪已到可达高度（离规划点 %.1f mm），不再下探，直接合爪",
-                         contact_info.get("track_mm", 0.0))
-            else:
-                log.info("下爪接触到东西了：第 %s 小步，跟随误差 %.1f mm（朝上 %.1f mm），"
-                         "停在 %s —— 不再往下压",
-                         contact_info.get("step"), contact_info.get("track_mm"),
-                         contact_info.get("along_mm"),
-                         np.round(np.asarray(contact_info.get("tip_m"), dtype=float), 4).tolist())
-        log.info("下爪：悬停姿态与目标姿态差 %.1f°，实到爪尖差 %.1f mm，求解分支=%s",
+        if arrived:
+            log.info("下爪到接近点（离规划点 %.1f mm），到达即终点，直接合爪",
+                     arrival_info.get("track_mm", 0.0))
+        elif _keep_fallback:
+            log.info("下爪一步没动（keep_fallback）——从悬停够不着，不是碰到障碍")
+        log.info("下爪：悬停姿态与目标姿态差 %.1f°，粗段离接近点 %.1f mm，求解分支=%s",
                  result["stages"]["descend"]["hover_vs_target_deg"],
                  (down["error_m"] or 0.0) * 1000,
                  (descend_debug or {}).get("selected", "无记录"))
@@ -1955,29 +1974,47 @@ class Pipeline:
         result["stages"]["descend"]["error_lateral_mm"] = _err_lat * 1000.0
         _over_vert = _err_vert > DESCEND_ABORT_M
         _over_lat = _err_lat > DESCEND_LATERAL_ABORT_M
-        if _keep_fallback or (not contacted and (_over_vert or _over_lat)):
+        # 停在接近点（approach-stop）打开时，"到没到"只信 descend_to_approach 的到达
+        # 信号：没到就是没到，跟差多少无关。2026-12-10 的失败正是"假接触"
+        # （detected=True）绕过了下面的距离闸，在悬停高度合了爪。关掉它（A/B 对照）
+        # 时没有这个信号，退回按距离判。
+        if not arrived and (_approach_stop or _keep_fallback or _over_vert or _over_lat):
             # 两种"没到位"要分开说，不然会把人带偏（实测被带偏过一整轮）：
-            #   求解器一支都没收（keep_fallback）→ **它一步没动**，是"从这儿够不太到"，
-            #   跟碰撞无关；报"被顶住了"会让人去查碰撞，方向全错。
+            #   求解器一支都没收（keep_fallback）/ 可达性收回 → **它一步没动**，是
+            #   "从这儿够不太到"，跟碰撞无关；报"被顶住了"会让人去查碰撞，方向全错。
             #   收下了、也走了、但停在半路 → 那才可能是被东西挡住。
-            if (descend_debug or {}).get("selected") == "keep_fallback":
+            clamped = float(down.get("reach_clamped_m") or 0.0)
+            if _keep_fallback or clamped > motion.CONTACT_COARSE_TOLERANCE_M:
+                why = str(down.get("why") or "").strip()
+                if not why:
+                    why = ("**从悬停位解不到那个接近点**（最接近的解也差 %.1f mm），"
+                           "所以一步没动——不是被东西挡住"
+                           % ((down.get("error_m") or 0.0) * 1000))
                 # Same "out of reach" family as the plan_reach failure above: the
                 # arm cannot reach the point from here, so backing the base up a
                 # little is a legitimate retry.
                 result["failure_kind"] = "out_of_reach"
                 result["problems"].append(
-                    "下爪没到位（爪尖差 %.1f mm，判据 %.0f mm）：**从悬停位解不到那个抓取点**"
-                    "（最接近的解也差这么多），所以一步没动——不是被东西挡住。"
-                    "没有合爪，这一轮作废。让这个点够得着：把物体往臂这边挪一点，"
-                    "或者让狗站近一点。"
-                    % ((down["error_m"] or 0.0) * 1000, DESCEND_ABORT_M * 1000))
+                    "下爪没完成：%s。没有合爪，这一轮作废。让这个点够得着："
+                    "把物体往臂这边挪一点，或者让狗站近一点。" % why)
+            elif _approach_stop:
+                # 到没到只信到达信号，不再拿 15/25 mm 的距离闸冒充原因：没到接近点
+                # 就是没到，差多少都可能（2026-12-10 那次差得不多，照样夹空）。
+                why = str(down.get("why") or "").strip()
+                detail = ("（%s）" % why) if why else (
+                    "（粗段离接近点 %.1f mm）" % ((down.get("error_m") or 0.0) * 1000))
+                result["problems"].append(
+                    "下爪没到接近点%s：没有合爪，这一轮作废。越不过去挤过去会把物体推走。"
+                    % detail)
             else:
                 result["problems"].append(
                     "下爪没走到位（爪尖 3D 差 %.1f mm：竖直 %.1f mm / 横向 %.1f mm；"
                     "判据 竖直 ≤ %.0f mm、横向 ≤ %.0f mm）：解出来了、也走了，但停在半路——"
-                    "越不过去挤过去会把物体推走，所以没有合爪。"
-                    % ((down["error_m"] or 0.0) * 1000, _err_vert * 1000, _err_lat * 1000,
-                       DESCEND_ABORT_M * 1000, DESCEND_LATERAL_ABORT_M * 1000))
+                    "越不过去挤过去会把物体推走，所以没有合爪。%s"
+                    % ((down.get("error_m") or 0.0) * 1000, _err_vert * 1000,
+                       _err_lat * 1000, DESCEND_ABORT_M * 1000,
+                       DESCEND_LATERAL_ABORT_M * 1000,
+                       ("（%s）" % down["why"]) if down.get("why") else ""))
             return result
 
         # ---- 5.5 横向校正已删 ----
