@@ -332,17 +332,19 @@ class VisionClient:
                 "captured_at": str(getattr(response, "captured_at", "") or ""),
                 "label": str(label or "")}
 
-    def locate_batch(self, target: str = "", snapshot_ids=None, max_images: int = 0) -> dict:
+    def locate_batch(self, target: str = "", snapshot_ids=None, max_images: int = 0,
+                     fuse: bool = False) -> dict:
         """多帧一次问 VLM（自动重试传输类失败）；语义同 `_locate_batch_once`。"""
         return self._with_retry(
             "locate_batch",
-            lambda: self._locate_batch_once(target, snapshot_ids, max_images))
+            lambda: self._locate_batch_once(target, snapshot_ids, max_images, fuse))
 
     def _locate_batch_once(self, target: str = "", snapshot_ids=None,
-                           max_images: int = 0) -> dict:
+                           max_images: int = 0, fuse: bool = False) -> dict:
         """多帧一次问 VLM"哪张最清楚"，再量被选中的那一帧；返回相机系几何量 dict。
 
         `snapshot_ids` 顺序即优先级；`max_images <= 0` 用服务默认（6，硬上限 8）。
+        `fuse=True`：服务把这一串帧（同一相机位姿）的深度去重后取中值，在融合深度上量。
         失败抛 VisionError：`kind="measurement"` 表示这批帧都没看清（换位姿有意义），
         其余同 locate。
         """
@@ -357,6 +359,11 @@ class VisionClient:
             snapshot_ids=json.dumps(ids),
             max_images=int(max_images or 0),
         )
+        if hasattr(request, "fuse"):
+            request.fuse = bool(fuse)
+        elif fuse:
+            raise VisionError("视觉服务的 LocateBatch 契约里还没有 fuse（客户端 codegen 过期）",
+                              kind="request")
         try:
             stub = self._stub_or_raise(service="locate_batch")
             response = stub.LocateBatch(request, timeout=self.timeout_s)

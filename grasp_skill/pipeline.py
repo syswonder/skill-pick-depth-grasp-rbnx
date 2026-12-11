@@ -1019,6 +1019,113 @@ class Pipeline:
             return None
         return 0.0
 
+    # 夹爪开合多帧融合（同一相机位姿）：确认满开 → 位置斜坡匀速合拢、沿程连拍 →
+    # 服务把这些帧的深度去重后逐像素取中值，指头挡住的地方用别的帧补回来。
+    # 回退点：环境变量 ROBONIX_GRASP_FUSED_SWEEP=0 关掉，退回原来的观察流程；
+    # 融合本身失败（拍失败/服务报错/量不出来）也自动回退，不多走一步。
+    FUSED_SWEEP_FRAMES = 8
+
+    def _fused_sweep_enabled(self) -> bool:
+        raw = os.environ.get("ROBONIX_GRASP_FUSED_SWEEP", "1").strip().lower()
+        return raw not in ("0", "false", "off", "no")
+
+    def _fused_sweep_available(self) -> bool:
+        """开关开着、视觉能钉帧、客户端能直接驱动夹爪、且跑得起来（有 rclpy）。"""
+        if not self._fused_sweep_enabled():
+            return False
+        if self.vision is None or not hasattr(self.vision, "capture"):
+            return False
+        if (not hasattr(self.client, "_publish_command")
+                or not hasattr(self.client, "_gripper_cmd")):
+            return False
+        try:
+            import rclpy  # noqa: F401 —— 只用它判可用性，真驱动在 _observe_fused 里
+        except ImportError:
+            return False
+        return True
+
+    def _fused_sweep_seconds(self) -> float:
+        try:
+            value = float(os.environ.get("ROBONIX_GRASP_FUSED_SWEEP_S", "3.5"))
+        except (TypeError, ValueError):
+            value = 3.5
+        return min(10.0, max(0.5, value))
+
+    def _observe_fused(self, result: dict) -> tuple:
+        """夹爪开合多帧融合看一眼。成功返回 (look, info)，失败返回 (None, info)。
+
+        拍点跟**时间**走，不跟读回走：夹爪反馈是延迟回放（实测相机已经合到位，读回
+        还停在满开），按读回定拍点会全拍在同一个姿态上。夹角爪协议没有速度字段，
+        用位置斜坡（每 20 ms 一个小台阶）把合拢速度压到 `_fused_sweep_seconds()`。
+        """
+        info = {"enabled": True}
+        if not self._fused_sweep_available():
+            info["why"] = "融合快拍不可用（开关关/视觉或客户端不支持）"
+            return None, info
+        import rclpy
+        shots = []
+        try:
+            current = float(self.client.state()["gripper_m"])
+            if current < self._opening_m() - GRIPPER_FULL_OPEN_TOL_M:
+                current = self.client.gripper(self._opening_m())
+            camera_base = np.asarray(self.client.state()["camera_pose"], dtype=float)
+
+            def snap(tag: str) -> None:
+                captured = self.vision.capture(label="fuse-%s" % tag)
+                shots.append(str(captured.get("snapshot_id") if isinstance(captured, dict)
+                                 else captured))
+
+            snap("open")
+            start_mm = current * 1000.0
+            sweep_s = self._fused_sweep_seconds()
+            total = max(2, int(self.FUSED_SWEEP_FRAMES))
+            capture_at = [k / float(total - 1) for k in range(1, total - 1)]
+            started = time.monotonic()
+            while True:
+                frac = min(1.0, (time.monotonic() - started) / sweep_s)
+                self.client._gripper_cmd = (start_mm + (5.0 - start_mm) * frac) / 1000.0
+                self.client._publish_command(
+                    self.client.state()["joints_deg"].tolist(), self.client._gripper_cmd)
+                rclpy.spin_once(self.client, timeout_sec=0.02)
+                if capture_at and frac >= capture_at[0] - 1e-9:
+                    capture_at.pop(0)
+                    snap("%02d" % len(shots))
+                if frac >= 1.0:
+                    break
+            hold_end = time.monotonic() + 0.4
+            while time.monotonic() < hold_end:
+                self.client._publish_command(
+                    self.client.state()["joints_deg"].tolist(), self.client._gripper_cmd)
+                rclpy.spin_once(self.client, timeout_sec=0.02)
+            snap("%02d" % len(shots))
+            measured = self.vision.locate_batch(target=self._target_name(),
+                                                snapshot_ids=shots,
+                                                max_images=len(shots), fuse=True)
+            look = self._observation_from_measured(measured, camera_base, "fused")
+            info.update({"frames": len(shots),
+                         "fuse": measured.get("fuse"),
+                         "elapsed_s": round(time.monotonic() - started, 2)})
+            log.info("融合快拍：%d 帧，融合无效 %s%%，用时 %.1f s",
+                     len(shots), (measured.get("fuse") or {}).get("invalid_pct"),
+                     info["elapsed_s"])
+            return look, info
+        except vision_service.VisionError as error:
+            info["why"] = str(error)
+            return None, info
+        except Exception as error:                   # noqa: BLE001 —— 回退路径，不抛
+            info["why"] = "%s: %s" % (type(error).__name__, error)
+            return None, info
+        finally:
+            # 把指头放开：命令式，不等延迟回读；下爪前 ensure_gripper_open 还会再确认。
+            try:
+                self.client._gripper_cmd = self._opening_m()
+                for _ in range(10):
+                    self.client._publish_command(
+                        self.client.state()["joints_deg"].tolist(), self.client._gripper_cmd)
+                    rclpy.spin_once(self.client, timeout_sec=0.02)
+            except Exception:                        # noqa: BLE001 —— 放开失败不改变结论
+                pass
+
     def _observe(self, result: dict) -> tuple:
         """第 1、2 步：去拍照位看一眼；看不准、且是"这一眼没量出来"那类失败，才换几个
         自动规划的观察位再找，找到即停；全看不准则回标称位。
@@ -1086,6 +1193,9 @@ class Pipeline:
             log.warning("批量观察：预判是否启用失败（%s: %s），先回标称位",
                         type(error).__name__, error)
             batch_first = False
+        if self._fused_sweep_available():
+            # 融合快拍必须在一个确定的相机位姿上做——用标称拍照位，所以这里不能跳过它。
+            batch_first = False
         if batch_first:
             result["stages"]["photo"] = {"target_joints_deg": [round(float(v), 2)
                                                                for v in photo_joints],
@@ -1117,6 +1227,22 @@ class Pipeline:
             """记下**这一眼是在哪副关节角上看的**（照片位，还是某个备用观察位）。"""
             result["stages"]["photo"]["look_joints_deg"] = [
                 round(float(v), 2) for v in self.client.state()["joints_deg"]]
+
+        # ---- 1.5 夹爪开合多帧融合（默认开；ROBONIX_GRASP_FUSED_SWEEP=0 回退） ----
+        #    在标称拍照位做：满开确认 → 匀速合拢沿程连拍 → 服务把同一位姿的多帧深度
+        #    去重后取中值。失败就回退下面原来的观察流程（批量/一眼一调），不留半成品。
+        if self._fused_sweep_available():
+            fused_look, fused_info = self._observe_fused(result)
+            result["stages"]["fused_sweep"] = fused_info
+            if fused_look is not None and fused_look.get("ok"):
+                result["stages"]["look_photo"] = fused_look.get("report")
+                snap_look_joints()
+                return fused_look, stage(
+                    fused=fused_info,
+                    notes=["融合快拍：%d 帧，服务融合无效 %s%%"
+                           % (fused_info.get("frames"),
+                              (fused_info.get("fuse") or {}).get("invalid_pct"))])
+            log.warning("融合快拍没成（%s），回退原来的观察流程", fused_info.get("why"))
 
         # ---- 2. 批量观察（可选）：先把候选位姿一排拍完，再一次请求问大模型 ----
         #   命中就直接返回（省掉"每拍一张问一次"的往返）；没量出来再走下面的一眼一调。
