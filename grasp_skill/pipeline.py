@@ -289,10 +289,6 @@ class Pipeline:
         # 测量缓存下来，pick 在同样的目标、臂没挪窝、且没过期时直接复用。
         self.reuse_look_config = dict(reuse_look_config or {})
         self._look_cache: dict | None = None
-        # 退避重试时的"少拍几张"：记住上一轮在哪个观察位看准过，第 2 轮起只拍它 + 一个候选。
-        # VLM 一次请求的耗时几乎随张数线性涨（实测 4 张 45–58 s），少一半就省 20–30 s。
-        self._attempt_no = 0
-        self._last_batch_pick: dict | None = None
         # 抓完回位到哪个姿态：必须和底盘 arm-home guard、piper_ctl.home 用同一个
         # 目标（清单 `home_joints_deg`）。默认全零；坏值退回全零并告警。
         self.home_joints_deg = [0.0] * 6
@@ -803,13 +799,6 @@ class Pipeline:
             log.warning("批量观察：取候选位姿出错（%s: %s），回退一眼一调",
                         type(error).__name__, error)
             return None, None
-        fav = self._last_batch_pick
-        if self._attempt_no > 1 and fav and fav.get("name"):
-            first = [p for p in poses if p[0] == fav["name"]][:1]
-            rest = [p for p in poses if p[0] != fav["name"]][:1]
-            poses = first + rest
-            log.info("批量观察（第 %d 轮）：上一轮在「%s」看准过，这轮只拍 %d 张",
-                     self._attempt_no, fav["name"], len(poses))
         if len(poses) < 2:
             return None, None        # 只有标称位一个时批量省不了 token，也没意义
 
@@ -920,8 +909,6 @@ class Pipeline:
                          "detector_batch": (measured.get("batch")
                                             if isinstance(measured, dict) else None),
                          "shots": batch_shots}
-        self._last_batch_pick = {"name": chosen["name"],
-                                 "joints_deg": list(chosen["joints_deg"])}
         result["stages"]["look_batch"] = dict(look["batch"])
         log.info("批量观察：拍了 %d 个机位（%s，每站 %d 帧）→ 一次请求，选中「%s」，用时 %.1f s",
                  len(shots), "、".join(s["name"] for s in shots),
@@ -1877,7 +1864,6 @@ class Pipeline:
         """执行一轮并在成功、失败、异常三种情况下都留现场证据。"""
         self._run_started = time.time()
         self._run_dir = None
-        self._attempt_no = int(getattr(self, "_attempt_no", 0)) + 1
         try:
             result = self._run_impl()
         except Exception as error:
