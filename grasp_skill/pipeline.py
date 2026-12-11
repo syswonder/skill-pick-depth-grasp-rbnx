@@ -1064,11 +1064,16 @@ class Pipeline:
             return None, info
         import rclpy
         shots = []
+        joints_deg = []
         try:
-            current = float(self.client.state()["gripper_m"])
+            state = self.client.state()
+            current = float(state["gripper_m"])
             if current < self._opening_m() - GRIPPER_FULL_OPEN_TOL_M:
                 current = self.client.gripper(self._opening_m())
-            camera_base = np.asarray(self.client.state()["camera_pose"], dtype=float)
+                state = self.client.state()
+            camera_base = np.asarray(state["camera_pose"], dtype=float)
+            # 快拍期间臂不动，关节角取一次就够；每 20 ms 再读一次 state() 要 spin + 算正解。
+            joints_deg = list(state["joints_deg"])
 
             def snap(tag: str) -> None:
                 captured = self.vision.capture(label="fuse-%s" % tag)
@@ -1085,7 +1090,7 @@ class Pipeline:
                 frac = min(1.0, (time.monotonic() - started) / sweep_s)
                 self.client._gripper_cmd = (start_mm + (5.0 - start_mm) * frac) / 1000.0
                 self.client._publish_command(
-                    self.client.state()["joints_deg"].tolist(), self.client._gripper_cmd)
+                    joints_deg, self.client._gripper_cmd)
                 rclpy.spin_once(self.client, timeout_sec=0.02)
                 if capture_at and frac >= capture_at[0] - 1e-9:
                     capture_at.pop(0)
@@ -1095,7 +1100,7 @@ class Pipeline:
             hold_end = time.monotonic() + 0.4
             while time.monotonic() < hold_end:
                 self.client._publish_command(
-                    self.client.state()["joints_deg"].tolist(), self.client._gripper_cmd)
+                    joints_deg, self.client._gripper_cmd)
                 rclpy.spin_once(self.client, timeout_sec=0.02)
             snap("%02d" % len(shots))
             measured = self.vision.locate_batch(target=self._target_name(),
@@ -1118,11 +1123,12 @@ class Pipeline:
         finally:
             # 把指头放开：命令式，不等延迟回读；下爪前 ensure_gripper_open 还会再确认。
             try:
-                self.client._gripper_cmd = self._opening_m()
-                for _ in range(10):
-                    self.client._publish_command(
-                        self.client.state()["joints_deg"].tolist(), self.client._gripper_cmd)
-                    rclpy.spin_once(self.client, timeout_sec=0.02)
+                if joints_deg:
+                    self.client._gripper_cmd = self._opening_m()
+                    for _ in range(10):
+                        self.client._publish_command(
+                            joints_deg, self.client._gripper_cmd)
+                        rclpy.spin_once(self.client, timeout_sec=0.02)
             except Exception:                        # noqa: BLE001 —— 放开失败不改变结论
                 pass
 
