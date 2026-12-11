@@ -22,6 +22,10 @@ CLOSING_STEP_DEG = 30.0
 # 也不会再被"物体上方不许大幅转动"那条闸拦住。
 # 真要站不到那个腕角（关节限位卡住），就该如实报"够不着"，而不是悄悄歪着夹。
 CLOSING_LIMIT_DEG = 0.0
+# 但首选之后紧跟它的 180° 翻转：两指对称，闭合线还是同一条，贴的仍是短轴——**不是**换方向，
+# 只是腕关节的解完全不同。首选方向被 J5/J6 限位卡住、解出来偏得离谱时，翻过来往往正正好
+# （实测同一位姿：首选横向差 42 mm、姿态偏 19°，翻转后 0.3 mm、0.0°）。
+CLOSING_FLIP_DEG = 180.0
 TILT_STEPS_DEG = (0.0, 5.0, 10.0, 20.0, 30.0, 45.0)
 
 # 爪尖到位判据：实际停的地方离目标不能超过这么多（三维直线距离，米）。
@@ -65,8 +69,10 @@ def plan_reach(calib, plan, tilt_limit_deg: float = 0.0,
         signs = (0,) if tilt == 0 else (1, -1)
         for sign in signs:
             approach = _tilted_approach(plan, tilt, sign)
-            for closing, offset in grasp.candidate_closings({**plan, "approach": approach.tolist()},
-                                                            step_deg, CLOSING_LIMIT_DEG):
+            closings = list(grasp.candidate_closings({**plan, "approach": approach.tolist()},
+                                                     step_deg, CLOSING_LIMIT_DEG))
+            closings += [(-closing, CLOSING_FLIP_DEG) for closing, _ in closings]
+            for closing, offset in closings:
                 candidate = grasp.rotation_from_axes(approach, closing)
                 solved = calib.solve(target, candidate, n_starts=n_starts)
                 if not solved.get("ok", False):
@@ -83,7 +89,7 @@ def plan_reach(calib, plan, tilt_limit_deg: float = 0.0,
                               "lateral_miss_m": verdict["lateral_miss_m"]})
                 score = (verdict["lateral_miss_m"] / grasp.LATERAL_TOL_M
                          + abs(verdict["along_miss_m"]) / grasp.ALONG_TOL_M
-                         + tilt / 45.0)          # 方向不再参与打分：只有一个候选（短轴）
+                         + tilt / 45.0)          # 方向不参与打分：两个候选的闭合线是同一条
                 if best is None or score < best[0]:
                     best = (score, closing, offset, approach, tilt, sign, solved, verdict)
                 if verdict["ok"]:
@@ -107,7 +113,9 @@ def plan_reach(calib, plan, tilt_limit_deg: float = 0.0,
         result["why"] = "；".join(verdict["reasons"])
     else:
         notes = []
-        if offset:
+        if offset >= CLOSING_FLIP_DEG:
+            notes.append("夹爪绕接近轴翻转了 180°（闭合线不变，首选方向腕关节转不到）")
+        elif offset:
             notes.append("闭合方向绕接近轴偏了 %.0f°（首选方向腕关节转不到）" % offset)
         if tilt:
             notes.append("工具轴%s放斜 %.0f°（严格垂直于平面够不着，这一档才到位）"
