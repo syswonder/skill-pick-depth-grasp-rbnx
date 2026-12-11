@@ -65,9 +65,11 @@ class FakeVision:
         self.captures.append(str(label))
         return "snap-%d" % len(self.captures)
 
-    def locate_batch(self, target="", snapshot_ids=None, max_images=0):
+    def locate_batch(self, target="", snapshot_ids=None, max_images=0,
+                     fuse=False, fuse_groups=None):
         self.batches.append({"target": target, "ids": list(snapshot_ids or []),
-                             "max_images": int(max_images)})
+                             "max_images": int(max_images), "fuse": bool(fuse),
+                             "fuse_groups": [list(g) for g in (fuse_groups or [])]})
         if self.fail_batch is not None:
             raise self.fail_batch
         payload = measured_payload()
@@ -198,6 +200,61 @@ def test_batch_hits_after_capturing_all_poses(monkeypatch):
     assert result["stages"]["look_batch"]["pose"] == "锚点 1"
 
 
+def test_batch_does_a_fused_sweep_at_every_pose(monkeypatch):
+    """多机位：每个机位各做一次夹爪开合快拍，每站一张代表图，整组帧交给服务。"""
+    rig = make_rig(anchors=[[10.0, 0.0, 0.0, 0.0, 0.0, 0.0]])
+    monkeypatch.setattr(pipeline, "observe_scan", StubScan())
+    vision = FakeVision(best_index=0)
+    rig.pipeline.vision = vision
+    monkeypatch.setattr(rig.pipeline, "_fused_sweep_available", lambda: True)
+    labels = []
+
+    def fake_sweep(label=""):
+        labels.append(label)
+        n = len(labels)
+        return {"snapshot_ids": ["g%d-a" % n, "g%d-b" % n],
+                "captures": [{"snapshot_id": "g%d-a" % n, "frame_id": "f%d" % n,
+                              "captured_at": "t%d" % n},
+                             {"snapshot_id": "g%d-b" % n, "frame_id": "", "captured_at": None}],
+                "joints_deg": [0.0] * 6, "camera_base": np.eye(4), "elapsed_s": 4.0}
+
+    monkeypatch.setattr(rig.pipeline, "_fused_sweep", fake_sweep)
+
+    result = {"ok": False, "stages": {}}
+    look, stage = rig.pipeline._observe(result)
+
+    assert look["ok"] is True
+    assert labels == ["标称位", "锚点 1"]                 # 每个机位都做了一次快拍
+    assert vision.captures == []                          # 没走单帧 capture
+    assert vision.batches[0]["ids"] == ["g1-a", "g2-a"]   # 每站一张代表图
+    assert vision.batches[0]["fuse_groups"] == [["g1-a", "g1-b"], ["g2-a", "g2-b"]]
+    assert result["stages"]["look_batch"]["shots"][0]["group"] == ["g1-a", "g1-b"]
+
+
+def test_fused_sweep_runs_at_nominal_when_batch_disabled(monkeypatch):
+    """批量关掉时，融合快拍回到标称位单独做一次（和批量一样用同一份 _fused_sweep）。"""
+    rig = make_rig(anchors=[[10.0, 0.0, 0.0, 0.0, 0.0, 0.0]],
+                   batch_config={"enabled": False})
+    monkeypatch.setattr(pipeline, "observe_scan", StubScan())
+    rig.pipeline.vision = FakeVision()
+    monkeypatch.setattr(rig.pipeline, "_fused_sweep_available", lambda: True)
+    labels = []
+
+    def fake_sweep(label=""):
+        labels.append(label)
+        return {"snapshot_ids": ["g1", "g2"], "captures": [],
+                "joints_deg": [0.0] * 6, "camera_base": np.eye(4), "elapsed_s": 4.0}
+
+    monkeypatch.setattr(rig.pipeline, "_fused_sweep", fake_sweep)
+
+    look, stage = rig.pipeline._observe({"ok": False, "stages": {}})
+
+    assert look["ok"] is True
+    assert labels == ["fuse"]                             # 只做标称位这一站
+    assert rig.pipeline.vision.batches[0]["fuse"] is True
+    assert rig.pipeline.vision.batches[0]["ids"] == ["g1", "g2"]
+
+
 def test_batch_uses_camera_pose_of_the_chosen_shot(monkeypatch):
     """选中的是老站那一帧时，换算必须用那一站的相机位姿（臂已在最后一站）。"""
     rig = make_rig(anchors=[[10.0, 0.0, 0.0, 0.0, 0.0, 0.0]])
@@ -308,7 +365,8 @@ class ReaimVision:
         self.captures.append(str(label))
         return "snap-%d" % len(self.captures)
 
-    def locate_batch(self, target="", snapshot_ids=None, max_images=0):
+    def locate_batch(self, target="", snapshot_ids=None, max_images=0,
+                     fuse=False, fuse_groups=None):
         self.batches += 1
         raise vision_service.VisionError(
             "批量里目标框贴到画面边上了（[765.4, 0.0, 855.0, 231.8]）", kind="measurement")

@@ -299,7 +299,7 @@ class VisionClient:
     def capture(self, label: str = "") -> dict:
         """把"此刻最新的那一帧"钉在服务内存里，回这一帧的现场（批量测量用）。
 
-        只是钉帧，不做检测也不花 VLM token；帧留在服务端（最多 16 帧，FIFO）。
+        只是钉帧，不做检测也不花 VLM token；帧留在服务端（最多 48 帧，FIFO）。
         返回 `{"snapshot_id", "frame_id", "captured_at", "label"}`：`captured_at`
         是服务进程的 monotonic（与技能同一台机器时可和技能侧时间对照，用来查
         "拍这一帧的时候臂是不是还在动"）。失败抛 VisionError（kind 语义同 locate）。
@@ -333,18 +333,22 @@ class VisionClient:
                 "label": str(label or "")}
 
     def locate_batch(self, target: str = "", snapshot_ids=None, max_images: int = 0,
-                     fuse: bool = False) -> dict:
+                     fuse: bool = False, fuse_groups=None) -> dict:
         """多帧一次问 VLM（自动重试传输类失败）；语义同 `_locate_batch_once`。"""
         return self._with_retry(
             "locate_batch",
-            lambda: self._locate_batch_once(target, snapshot_ids, max_images, fuse))
+            lambda: self._locate_batch_once(target, snapshot_ids, max_images, fuse,
+                                            fuse_groups))
 
     def _locate_batch_once(self, target: str = "", snapshot_ids=None,
-                           max_images: int = 0, fuse: bool = False) -> dict:
+                           max_images: int = 0, fuse: bool = False,
+                           fuse_groups=None) -> dict:
         """多帧一次问 VLM"哪张最清楚"，再量被选中的那一帧；返回相机系几何量 dict。
 
         `snapshot_ids` 顺序即优先级；`max_images <= 0` 用服务默认（6，硬上限 8）。
         `fuse=True`：服务把这一串帧（同一相机位姿）的深度去重后取中值，在融合深度上量。
+        `fuse_groups`：按机位分组，和 `snapshot_ids` 一一对应（每组的第一帧就是对应的
+        `snapshot_ids` 那一张）；服务只融合**被选中**那一组的深度。多机位快拍用这个。
         失败抛 VisionError：`kind="measurement"` 表示这批帧都没看清（换位姿有意义），
         其余同 locate。
         """
@@ -354,6 +358,7 @@ class VisionClient:
         ids = [str(v) for v in (snapshot_ids or [])]
         if not ids:
             raise VisionError("locate_batch 至少要一个 snapshot_id", kind="request")
+        groups = [[str(v) for v in group] for group in (fuse_groups or [])]
         request = geometry_pb.LocateBatch_Request(
             target=str(target or "").strip(),
             snapshot_ids=json.dumps(ids),
@@ -364,6 +369,12 @@ class VisionClient:
         elif fuse:
             raise VisionError("视觉服务的 LocateBatch 契约里还没有 fuse（客户端 codegen 过期）",
                               kind="request")
+        if hasattr(request, "fuse_groups"):
+            request.fuse_groups = json.dumps(groups) if groups else ""
+        elif groups:
+            raise VisionError(
+                "视觉服务的 LocateBatch 契约里还没有 fuse_groups（客户端 codegen 过期）",
+                kind="request")
         try:
             stub = self._stub_or_raise(service="locate_batch")
             response = stub.LocateBatch(request, timeout=self.timeout_s)
