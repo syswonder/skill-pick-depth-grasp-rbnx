@@ -129,11 +129,22 @@ class Calibration:
     # ---------- 位姿 ----------
 
     def flange(self, joints_deg) -> np.ndarray:
-        """关节角 → 法兰在基座系的位姿（带几何修正）。"""
+        """**编码器角**（臂话题上报的那份，IK 解出来的也是同一口径）→ 法兰位姿（带几何修正）。
+
+        零点在这里加一次：修正的定义是"真实角度 = 编码器读数 + zeros"（见
+        common/robot/kinematics.py 开头），而臂的 `joint_states` / `joint_command`
+        两端口径相同、都**不**替我们加零点（实测：下爪命令 1.70° 时反馈 1.73°，
+        1:1 跟到）。所以每个关节走的都是"编码器角"，正解时统一在这里补零点。
+
+        **不要再对返回值套 command_joints()**：那等于把零点减回去，而传感器/命令
+        都没加过它——结果就是每次"到位"都差一个零点力臂。实测（2026-11-30 抓萝卜）
+        J4 零点 -4.66° 在 0.38 m 力臂上就是 15.6 mm：反馈只差 0.06°，`move_tip`
+        却认为爪尖差 15.9 mm，判"被挡住"、不合爪、整轮作废。
+        """
         return flange_of(list(joints_deg), None, None, self.correction)
 
     def flange_from_feedback(self, feedback: dict) -> np.ndarray:
-        """臂上报的关节角与位姿 → 法兰位姿；有修正时以关节角为准。"""
+        """臂上报的关节角与位姿 → 法兰位姿；有修正时以关节角为准（口径同 `flange`）。"""
         return flange_of(feedback["joints_deg"], feedback["pos"], feedback["euler_zyx"],
                          self.correction)
 
@@ -230,18 +241,25 @@ class Calibration:
         euler_zyx_deg = _euler_zyx_deg(rotation)
         # 第一颗起点用"臂现在在哪儿"（seed() 记下的那份）：LM 从当前姿态往下走，既快
         # （到位时第一颗就收手）又不会无缘无故换分支。没 seed 过（比如第一次求解）就
-        # 用铺开的确定性起点。
+        # 用铺开的确定性起点。**记的是编码器角，链吃的是修正后的真实角**——和 `flange`
+        # 同一个口径，别把两套数混着喂。
         start = (None if getattr(self, "_last_joints_deg", None) is None
-                 else np.deg2rad(np.asarray(self._last_joints_deg, dtype=float)))
+                 else np.deg2rad(kinematics.corrected_joints(self._last_joints_deg,
+                                                             self.correction)))
         result = solve_ik(target_flange_pos, euler_zyx_deg, self.chain, self.bounds,
                           n_starts=n_starts, seed=seed, start=start)
         if result is None or not result.success:
             return {"ok": False, "message": "IK 没收敛：%s" % (None if result is None else result.message)}
         reached = np.asarray(self.chain.forward_kinematics(result.x).matrix())
         reached_tip = reached[:3, 3] + reached[:3, :3] @ self.tip_in_flange
+        # **交回去的是编码器角**（command_joints 把零点减掉），不是链里的真实角：
+        # 上层拿到就原样发给臂的 joint_command，而臂的命令/反馈两端都不加零点。
+        # 曾经在这里交真实角，臂 1:1 跟到之后 `flange()` 又加一次零点——J4 的
+        # -4.66° 在 0.38 m 力臂上就是 15.6 mm，每轮"下爪没到位"报被挡住、不合爪。
+        joints_deg = kinematics.command_joints(np.rad2deg(result.x), self.correction)
         return {
             "ok": True,
-            "joints_deg": [float(v) for v in np.rad2deg(result.x)],
+            "joints_deg": [float(v) for v in joints_deg],
             "flange": reached.tolist(),
             "tip": reached_tip.tolist(),
             "rotation": reached[:3, :3].tolist(),          # 实际到位的姿态，偏差要按它算

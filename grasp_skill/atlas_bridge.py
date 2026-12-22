@@ -109,6 +109,12 @@ class Config:
     # 键与默认值在 grasp_skill/observe_scan.py 的 SCAN_DEFAULTS 里。这里原样收着、
     # **不合并默认值**——合并留给规划那一步（observe_scan.merged_config）。
     observe_scan: dict = field(default_factory=dict)
+    # 几何预筛：换观察位之前先用 FK 算一眼这个视角能不能看到工作区（grasp_skill/look_gate.py）。
+    # 默认值在那边合并，这里原样收着；不配 = 用默认（开着，只做"看不到就跳过 + 去重"）。
+    look_gate: dict = field(default_factory=dict)
+    # 批量观察：把候选观察位一排拍完（只钉帧），最后**一次请求**带 N 张图问大模型。
+    # 键：enabled（默认开）、max_images（默认 6，服务端上限 8）。关掉/失败自动退回一眼一调。
+    look_batch: dict = field(default_factory=dict)
 
     # ── 视觉服务（service/perception/grasp_geometry/locate）──
     # 多实例部署时用它去歧义（atlas 上同类服务不止一个）；空 = 要求恰好一个。
@@ -122,6 +128,15 @@ class Config:
     table_height_m: float = 0.0             # 桌面在基座系的高度；只在诊断/扫描兜底里用
     # 够不着时的退避重试（见 grasp_skill/backoff.py）。
     backoff: dict = field(default_factory=dict)
+
+    # 抓完回位 / 退避回 home 用的姿态（6 个关节角，度）。必须与底盘
+    # `arm_home_deg`、`piper_ctl.home_joints_deg` 一致，否则抓完底盘 guard
+    # 还会再补一次 arm/home。空 = 全零。
+    home_joints_deg: list | None = None
+
+    # 「observe 刚量过就别在 pick 里再找一遍」的复用窗口：enabled / max_age_s /
+    # max_joint_delta_deg。臂挪过窝或目标变了就不复用（见 pipeline._take_cached_look）。
+    reuse_look: dict = field(default_factory=dict)
 
     # ── put_down 的落点 ──
     # 6 个关节角（度）。没配就在当前位张开夹爪（不动臂）。
@@ -153,6 +168,14 @@ class Config:
         if not isinstance(observe_scan, dict):
             log.warning("observe_scan 不是字典，按空处理（用默认：开启、最多 4 个观察位）")
             observe_scan = {}
+        look_gate = cfg.get("look_gate") or {}
+        if not isinstance(look_gate, dict):
+            log.warning("look_gate 不是字典，按空处理（用默认：开启几何预筛）")
+            look_gate = {}
+        look_batch = cfg.get("look_batch") or {}
+        if not isinstance(look_batch, dict):
+            log.warning("look_batch 不是字典，按空处理（用默认：开启批量观察）")
+            look_batch = {}
         backoff = cfg.get("backoff") or {}
         if not isinstance(backoff, dict):
             log.warning("backoff 不是字典，按空处理（用默认：开启、最多 1 次）")
@@ -174,6 +197,8 @@ class Config:
             calib=calib,
             out_dir=text("out_dir"),
             observe_scan=observe_scan,
+            look_gate=look_gate,
+            look_batch=look_batch,
             vision_provider_id=text("vision_provider_id"),
             vision_timeout_s=vision_timeout_s,
             object_size_mm={k: float(v) for k, v in size.items()},
@@ -303,14 +328,21 @@ def on_activate():
                 scene=_state.facts,
                 vision=vision,
                 observe_scan_config=config.observe_scan,
+                look_gate_config=config.look_gate,
+                look_batch_config=config.look_batch,
+                home_joints_deg=config.home_joints_deg,
+                reuse_look_config=config.reuse_look,
                 # out_dir 空 = 不落盘（默认）。落也只落结果 JSON，不落原始帧——
                 # 帧在视觉服务那边的请求留档里。
                 out_dir=(Path(config.out_dir) if config.out_dir else None))
-            # 够不着时的退避重试需要底盘（站/趴/前进）。解析不到底盘不算激活失败：
-            # 没有底盘的部署照样能抓，只是不重试。
-            if bool((config.backoff or {}).get("enabled", True)):
-                from . import chassis as chassis_mod
+            # 底盘不只是退避重试要用：动臂前还要靠它确认"现在是趴姿"（_ensure_prone）。
+            # 解析不到底盘不算激活失败——没有底盘的部署照样能抓，只是不做这两件事。
+            from . import chassis as chassis_mod
+            try:
                 _state.chassis = chassis_mod.open_chassis(skill)
+            except Exception as error:             # noqa: BLE001
+                log.warning("底盘能力解析失败（也就不用退避/趴姿检查）：%s", error)
+                _state.chassis = None
         log.info("depth_grasp 已激活")
         return Ok()
     except Exception as error:                     # noqa: BLE001 —— 激活失败要原样报出去
@@ -364,6 +396,38 @@ def _json_default(value):
     raise TypeError(f"not JSON serializable: {type(value).__name__}")
 
 
+
+PRONE_POSTURES = ("idle", "sitting")
+ARM_HOME_CONTRACT = "robonix/primitive/arm/home"
+
+
+def _ensure_prone(where: str) -> tuple[bool, str]:
+    """动臂前保证底盘是趴着的（idle / sitting）。
+
+    抓取标定、观察位、手眼外参都是按趴姿做的；站姿（rl_control/standing）下让臂去
+    拍照位，相机根本不在标定的那个高度上，而且臂很容易扫到东西。pilot 的 soul 里
+    写了「先趴下再抓」，但那是提示词层面，模型会忘，所以在技能入口兜一层：
+    不趴着就先切 sit（底盘 side 的 arm-home guard 会自己把臂收回 home），切不过去
+    就如实拒绝，不要带着站姿去动臂。
+    """
+    chassis = _state.chassis
+    if chassis is None:
+        return True, "（无底盘能力，跳过趴姿检查）"
+    current = chassis.get_posture()
+    if current in PRONE_POSTURES:
+        return True, current
+    if not current:
+        log.warning("查不到底盘姿态（%s），仍按趴姿流程继续", where)
+        return True, ""
+    log.info("%s：底盘当前 %s 不是趴姿，先切 sit（臂会先回 home）", where, current)
+    ok, detail = chassis.set_posture("sit", timeout_s=90.0)
+    if ok:
+        log.info("%s：已趴下（%s）", where, detail)
+        return True, detail
+    log.warning("%s：切 sit 失败：%s", where, detail)
+    return False, detail
+
+
 def _grasp_with_backoff(pipeline, config: Config | None) -> dict:
     """够不着（out_of_reach）时：回 home → 站立 → 前进一小段 → 趴下 → 再抓。"""
     backoff = (config.backoff if config is not None else {}) or {}
@@ -387,6 +451,7 @@ def _grasp_with_backoff(pipeline, config: Config | None) -> dict:
         forward_m=max(0.0, number("forward_m", 0.10)),
         settle_s=max(0.0, number("settle_s", 0.5)),
         home_on_failure=bool(backoff.get("home_on_failure", enabled)),
+        home_joints=config.home_joints_deg,
     )
 
 
@@ -406,6 +471,11 @@ def _run(action: str, want_target: str = "") -> tuple:
     pipeline.scene["target"]["name"] = "object_%s" % want_target.strip()
     config = _state.config
     with _state.lock:                              # 一条臂同一时刻只能有一轮在跑
+        prone_ok, prone_detail = _ensure_prone(action)
+        if not prone_ok:
+            return False, "posture", \
+                "底盘不在趴姿、切 sit 没成功（%s）：先让底盘趴下再动臂——%s" % (
+                    action, prone_detail), {}
         stale = _state.client.stale_sources()
         if stale:
             # 节点在两次工具调用之间不 spin，所以每次进来 _seen 都会"过期"——

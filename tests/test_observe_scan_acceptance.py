@@ -147,7 +147,10 @@ def make_rig(config=None, surface_z=SURFACE_Z, scene=None):
     pipe = pipeline.Pipeline(client=client, calib=calib, servo=servo, scene=scene,
                              out_dir=None,                     # 不落盘：测试不碰文件
                              vision=None,                      # 这一组只替换 _look
-                             observe_scan_config=config)
+                             observe_scan_config=config,
+                             # 几何预筛单独测（tests/test_look_gate.py）：
+                             # 这一组断言的是「规划器给几个就走几个」的老行为。
+                             look_gate_config={"enabled": False})
     return SimpleNamespace(calib=calib, client=client, scene=scene,
                            pipeline=pipe, moves=moves)
 
@@ -683,8 +686,12 @@ def test_run_reports_scanned_problem_and_stage(monkeypatch):
 
 
 def test_run_does_not_add_scan_stage_when_nominal_look_ok(monkeypatch):
-    """标称位看准了（后续因计划不过关而停）：stages 里不该有 observe_scan。"""
-    rig = make_rig()
+    """标称位看准了、但规划被拒（换位重试关闭）：stages 里不该有 observe_scan。
+
+    2026-11 起加了「规划被拒就换几个观察位重新规划」（`observe_scan.plan_retry_views`，
+    默认 4），这条用例的意图是"只看首眼"，所以显式关掉换位重试；重试本身另有覆盖。
+    """
+    rig = make_rig(config={"plan_retry_views": 0})
     lister = LookScript(rig, [ok_look()])
     monkeypatch.setattr(rig.pipeline, "_look", lister)
     monkeypatch.setattr(pipeline.grasp, "plan",
@@ -694,7 +701,10 @@ def test_run_does_not_add_scan_stage_when_nominal_look_ok(monkeypatch):
 
     assert result["ok"] is False
     assert "observe_scan" not in result["stages"]
-    assert result["problems"] == ["计划没通过：验收桩：计划不过"]
+    assert result["failure_kind"] == "out_of_reach"
+    assert result["problems"] == [
+        "够不着：标称位和 0 个备用观察位都没规划出合格的抓取"
+        "（photo: 验收桩：计划不过）"]
     assert "photo" in result["stages"] and "look_photo" in result["stages"]
 
 

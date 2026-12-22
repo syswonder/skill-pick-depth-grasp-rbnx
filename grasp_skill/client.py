@@ -205,6 +205,7 @@ class Client(Node):
         # calib.flange 返回的**已经是基座系**，所以不再乘 to_base（那是给话题的世界系用的）。
         flange_base = self.calib.flange(self._joints["joints_deg"])
         tip = self.calib.tip(flange_base)
+        now = time.monotonic()
         return {
             "joints_deg": self._joints["joints_deg"].tolist(),
             "gripper_m": float(self._joints["gripper_m"]),
@@ -212,6 +213,11 @@ class Client(Node):
             "tip": tip,
             "camera_pose": flange_base @ self.calib.X,
             "end_pose_world": self._end_pose,
+            # 这一帧状态的新鲜度：查"拍这一帧时臂还在不在动"用。
+            "joints_stamp": self._joints.get("stamp"),
+            "joints_age_s": round(now - self._seen.get("joints", 0.0), 3),
+            "end_pose_age_s": round(now - self._seen.get("end_pose", 0.0), 3),
+            "stale_sources": self.stale_sources(),
         }
 
     # ---------- 臂 ----------
@@ -289,7 +295,14 @@ class Client(Node):
             踩过：加压时每一步都被方块顶住、`moved` 永远为假，19 步各耗满 6 秒超时，
             合爪那一段从 19 秒涨到 97 秒——抓取按钮要等一分半。
         """
-        self._gripper_cmd = max(0.0, float(opening_m)) / 2.0       # 开口宽度 → 单指行程
+        # 单位链路（2026-11-19 实测校正）：`joint_command.position[6]` 与
+        # `joint_states.gripper` 都是**开口宽度（米）**，同一口径。现场对照：
+        # `set_gripper(0.102)` → 节点按 gripper_stroke_m 夹到 100.0 mm → 回读 0.0994。
+        # 这里曾经写 `/ 2.0`（当成单指行程），那是补偿旧清单的
+        # `gripper_val_mutiple: 2`（节点把命令乘 2）；11-16 乘数改回 1 之后，
+        # 再除 2 就只剩一半——满开口 102 mm 只开到 ~51 mm，现场表现为
+        # 「夹爪不张到最大、直接蹭着物体下去夹」。
+        self._gripper_cmd = max(0.0, float(opening_m))
         deadline = time.monotonic() + timeout_s
         stable_needed = int(GRIPPER_STABLE_S / GRIPPER_SAMPLE_S)
         start = self._joints["gripper_m"] if self._joints is not None else None
@@ -304,7 +317,12 @@ class Client(Node):
             now = float(self._joints["gripper_m"])
             if start is None:
                 start = now
-            if abs(now - start) > GRIPPER_MOVE_M:
+            # "动过"必须是**朝命令方向**动过：下爪那段刚发过"张开"，指头还在往张开位
+            # 走的路上时，合爪第一条命令发出去，读数会继续变大——那是上一条命令的余程，
+            # 不是这条命令生效了。把它算成 moved=True，gripper() 就会在 99.3 mm（全开）
+            # 2.4 秒就返回，合爪那一段随即在全开位判成"被顶住"（实测 2026-11-30 18:00）。
+            if (abs(now - start) > GRIPPER_MOVE_M
+                    and (self._gripper_cmd - start) * (now - start) > 0.0):
                 moved = True
             stable = stable + 1 if (last is not None and abs(now - last) < GRIPPER_STABLE_M) else 0
             last = now
@@ -322,7 +340,14 @@ class Client(Node):
         抬起途中才夹到方块，随即滑脱（现场症状：下爪时夹具没闭拢、边抬边闭）。
         这里要求一个 1.5 秒窗口内的极差 < 0.05 mm —— 慢爬也算动。
         """
-        self._gripper_cmd = max(0.0, float(opening_m)) / 2.0       # 开口宽度 → 单指行程
+        # 单位链路（2026-11-19 实测校正）：`joint_command.position[6]` 与
+        # `joint_states.gripper` 都是**开口宽度（米）**，同一口径。现场对照：
+        # `set_gripper(0.102)` → 节点按 gripper_stroke_m 夹到 100.0 mm → 回读 0.0994。
+        # 这里曾经写 `/ 2.0`（当成单指行程），那是补偿旧清单的
+        # `gripper_val_mutiple: 2`（节点把命令乘 2）；11-16 乘数改回 1 之后，
+        # 再除 2 就只剩一半——满开口 102 mm 只开到 ~51 mm，现场表现为
+        # 「夹爪不张到最大、直接蹭着物体下去夹」。
+        self._gripper_cmd = max(0.0, float(opening_m))
         deadline = time.monotonic() + timeout_s
         window = []                       # [(时刻, 开口)]，只留最近 GRIPPER_SETTLE_WINDOW_S
         while time.monotonic() < deadline:

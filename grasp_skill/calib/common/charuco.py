@@ -70,17 +70,36 @@ class Board:
                 f"码 {self.marker_len_m * 1000:.1f} mm，{self.dictionary_name}，"
                 f"共 {self.total_corners} 个内角点，板面 {width * 1000:.0f}x{height * 1000:.0f} mm")
 
-    def detect(self, image) -> tuple[np.ndarray | None, np.ndarray | None]:
+    def detect(self, image, min_corners: int = 1) -> tuple[np.ndarray | None, np.ndarray | None]:
         """在一张图里找内角点。
 
         Args:
             image: BGR 或灰度图。
+            min_corners: 少于这个数量的角点就认为这一帧不够用，会自动放大重检
+                （板子远/小的时候 OpenCV 的 CharucoDetector 会整片漏检，放大一倍
+                能把 20 多个角点的临界帧救到 40+；坐标最后会除回原图尺度）。
 
         Returns:
             (corners, ids)：corners 是 N x 1 x 2 的亚像素坐标，ids 是 N x 1 的角点编号；
             找不到时两个都是 None。
         """
         gray = image if image.ndim == 2 else cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+        corners, ids = self._detect_once(gray)
+        if ids is not None and len(ids) >= max(1, int(min_corners)):
+            return corners, ids
+        best_corners, best_ids = corners, ids
+        best_n = 0 if ids is None else len(ids)
+        for scale in (2.0, 3.0):
+            if best_n >= max(1, int(min_corners)):
+                break
+            up = cv2.resize(gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+            c2, i2 = self._detect_once(up)
+            n2 = 0 if i2 is None else len(i2)
+            if n2 > best_n:
+                best_corners, best_ids, best_n = c2 / scale, i2, n2
+        return best_corners, best_ids
+
+    def _detect_once(self, gray) -> tuple[np.ndarray | None, np.ndarray | None]:
         corners, ids, _, _ = self.detector.detectBoard(gray)
         if corners is None or ids is None or len(ids) == 0:
             return None, None

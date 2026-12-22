@@ -34,17 +34,23 @@ GRASP_TOP_MARGIN_M = 0.003
 OPENING_MARGIN_M = 0.010
 # 超过这个高度就不当"平放的小物体"处理了，多半是平面拟合选错了面
 MAX_OBJECT_HEIGHT_M = 0.20
+# 临时热修：下爪终点整体抬高这么多（m），用于排查“抓红萝卜触地”。
+# 2026-12-03 用户要求先简单抬高 1 cm 复测；确认后应改回 0 或按标定结果修正。
+GRASP_TIP_RAISE_M = 0.010
 
 # 允许的姿态偏差。J5 只有 ±69.9°，斜面一大，"严格垂直于平面"就转不过去。实际按能到多少
 # 算多少，偏差记在计划里；偏到超过这个角度就不要了——那样两指是斜着切进去的，
 # 接触从面变成线，抓不稳。实测这条臂：绕基座 y 轴倾 40° 时正好用满，绕 x 轴约 20°。
-MAX_OBLIQUITY_DEG = 12.0
+# 2026-12-03 用户要求放宽：趴姿抓地面萝卜时四个观察位都在 24–28.5°，原 20° 全被拒；
+# 先放到 35° 复测。
+MAX_OBLIQUITY_DEG = 35.0
 # 到位误差分两个方向看：横向差多少、沿接近方向差多少。沿轴深一点浅一点无所谓，
 # 物体只是落在夹持段的不同位置；横向差了就是夹在边上或者夹空。
-LATERAL_TOL_M = 0.005
+# 2026-12-03 用户要求放宽：趴姿四个候选横向差 15.9–16.9mm，原 12mm 全被拒；先放 20mm。
+LATERAL_TOL_M = 0.020
 ALONG_TOL_M = 0.010
 # 闭合方向要落在平面内：偏出平面就是两指一个在上一个在下地夹，等于用指尖顶着物体
-CLOSING_OFF_PLANE_TOL_DEG = 8.0
+CLOSING_OFF_PLANE_TOL_DEG = 14.0
 
 
 def _unit(vector) -> np.ndarray:
@@ -209,6 +215,11 @@ def plan(top_point, plane, long_axis, closing, footprint_width,
 
     hover_tip = top_point + hover_m * normal
     tip_height = descent["height_m"]
+    # 临时热修：把下爪终点整体抬 GRASP_TIP_RAISE_M，避免爪尖贴地。
+    # 只抬高终点，悬停点不动；上限仍压在物体顶面以下 GRASP_TOP_MARGIN_M。
+    if tip_height is not None:
+        tip_height = min(tip_height + GRASP_TIP_RAISE_M,
+                         object_height - GRASP_TOP_MARGIN_M)
     grasp_tip = None
     descent_distance = None
     if tip_height is not None:

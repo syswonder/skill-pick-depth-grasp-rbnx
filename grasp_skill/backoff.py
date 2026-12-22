@@ -27,7 +27,8 @@ def run_with_backoff(pipeline, client, chassis, *,
                      max_attempts: int = 1,
                      forward_m: float = 0.10,
                      settle_s: float = 0.5,
-                     home_on_failure: bool = True) -> dict:
+                     home_on_failure: bool = True,
+                     home_joints=None) -> dict:
     """跑一轮抓取；够不着就退避后重试，最多 `max_attempts` 次。
 
     每次退避的顺序（用户要求）：臂先回 home → 站立（底盘移动要求 RL 控制）→ 前进
@@ -50,7 +51,8 @@ def run_with_backoff(pipeline, client, chassis, *,
         attempts.append(record)
         log.info("够不着：第 %d/%d 次退避（回 home → 前进 %.2f m → 再抓）",
                  attempt, max_attempts, forward_m)
-        ok, message = _nudge(client, chassis, forward_m, settle_s, record)
+        ok, message = _nudge(client, chassis, forward_m, settle_s, record,
+                             home_joints=home_joints)
         if not ok:
             record["result"] = "aborted"
             record["message"] = message
@@ -68,14 +70,14 @@ def run_with_backoff(pipeline, client, chassis, *,
             and result.get("failure_kind") == REACH_FAILURE):
         # 不管还有没有下一次，失败后都把臂收回来：底盘/导航接着动的时候，
         # 臂举在拍照位或悬停位是不安全的。
-        _home(client, result)
+        _home(client, result, home_joints=home_joints)
     return result
 
 
 def _nudge(client, chassis, forward_m: float, settle_s: float,
-           record: dict) -> tuple[bool, str]:
+           record: dict, home_joints=None) -> tuple[bool, str]:
     """回 home → stand → move → sit。每步都写进 record，失败就停。"""
-    ok, message = _move_home(client)
+    ok, message = _move_home(client, home_joints)
     record["arm_home"] = message
     if not ok:
         return False, message
@@ -107,24 +109,29 @@ def _nudge(client, chassis, forward_m: float, settle_s: float,
     return True, "ok"
 
 
-def _move_home(client) -> tuple[bool, str]:
-    """Send home and verify the arm actually got there."""
+def _move_home(client, home_joints=None) -> tuple[bool, str]:
+    """Send home and verify the arm actually got there.
+
+    `home_joints` 由部署清单透传（必须与底盘 arm_home_deg / piper_ctl 的 home 一致）；
+    没给就退回模块默认的 HOME_JOINTS_DEG（全零）。
+    """
+    target = list(home_joints or HOME_JOINTS_DEG)
     try:
-        actual = client.move_joints(list(HOME_JOINTS_DEG))
+        actual = client.move_joints(target)
     except Exception as error:                     # noqa: BLE001 —— 由调用方如实上报
         return False, f"回 home 失败：{type(error).__name__}: {error}"
     if actual is None:
         return False, "回 home 失败：没有关节反馈"
-    error = max(abs(float(a) - b) for a, b in zip(actual, HOME_JOINTS_DEG))
+    error = max(abs(float(a) - b) for a, b in zip(actual, target))
     if error > HOME_TOL_DEG:
         return False, (f"回 home 没到位（最大差 {error:.1f}°，判据 "
                        f"{HOME_TOL_DEG:.0f}°）——示教模式、被挡住或 CAN 异常？")
     return True, "ok"
 
 
-def _home(client, result: dict) -> None:
+def _home(client, result: dict, home_joints=None) -> None:
     """Best-effort return to home; failures go into the result, not an exception."""
-    ok, message = _move_home(client)
+    ok, message = _move_home(client, home_joints)
     result.setdefault("stages", {})["backoff_home"] = message
     if not ok:
         result.setdefault("problems", []).append("退避后" + message)
